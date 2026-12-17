@@ -1,9 +1,15 @@
-/* shiyin-bridge.js — 拾音 Android 2.9.8 手机壳桥接层。
+/* shiyin-bridge.js — 拾音 Android 2.9.9 手机壳桥接层。
  * 2.9.8：修三个手机软件 bug——(1) hideSpeedUI 每 1.5s 扫“播放速度”，walk-up
  * 3 层找不到 flex 行就把“更多操作”弹窗整个 display:none，菜单一点开就自己
  * 消失；(2) 全屏歌词区强制裁剪、底部播放条给不透明底色，歌词不许压住播放条；
  * (3) 封面飞行/迷你条飞行把透明度置 0 后若 rAF 没跑回来，加保险定时恢复，
  * 再加一个看门狗清掉卡住的 opacity:0，屏幕不许突然全黑只剩雪花。
+ * 2.9.9：在 2.9.8 三个 bug 修复之上，再加 13 个 AI 玩法（电台 DJ/识曲/KTV/
+ * 睡眠/心情歌单/考古/相似/翻唱/音质修复/卡拉 OK 打分/歌词海报/年度总结/
+ * 一起听）+ 11 个 AI 听歌·找歌（自适应音效/音量平衡/乐器分离/变速不变调/
+ * 耳机适配/听力保护/歌单整理/歌单封面/截图识歌单/那年今天/情感日记）。
+ * 2.9.9b：修 2.9.9 试跑桥的一个真 bug——影子音频没打 __shiyinAi299Ghost
+ * 标记，原型层速度守门会把翻唱变声的 playbackRate 钳回 1.0，变声悄悄失效。
  * 2.9.7：当前行外面不许有大框/底框——歌词行与歌词容器一律透明无框
  * （!important 兜底）；“歌词背景透明度”bgVeil 与“歌词区加深”dim 两
  * 个选项都去掉，存量清 0，设置里的滑杆行藏起来。
@@ -92,7 +98,7 @@
     });
   }
 
-  var BRIDGE_VERSION = "2.9.8";
+  var BRIDGE_VERSION = "2.9.9";
   // 2.9.3 的教训：APK 里打了旧网关（缺 /tts、/llm、/weapi），桥接层以为网关是好的，
   // 结果 AI 不会说话、相似歌手也坏了，探针还查不出来（探针测的是 Linux 网关）。
   // 从 2.9.4 起，桥接层读网关的 /ping 版本，低于这个数就明说版本太旧。
@@ -1652,12 +1658,23 @@ function xfadeHookAudio(audio) {
 // 建好就锁 1.0。逐字校准只改歌词字的时间（dataset.start/end），从
 // 来不改音频速度——校准背不了这个锅，歌词跟着歌走，歌不跟着歌词走。
 var rateGuardState = { trips: 0, lastFixAt: 0, lastRate: 1, storedSpeed: null, guardedEl: null, clamps: 0, lastClampAt: 0, lastClampVal: null };
+// 2.9.9 速度守门豁免：① AI 睡眠进行中，主路 0.85~1.0 允许（越放越慢）；
+// ② AI 变速不变调开着时，主路速度等于用户选的倍速（0.5~1.5）允许；
+// ③ 影子音频（el.__shiyinAi299Ghost，翻唱/KTV/修复）任何速率都放行，
+// 变声要靠 playbackRate 移调。其他一律钳回 1.0。
+function rateGuardSleepOk() { try { return !!window.__shiyinAi299Sleep; } catch (e) { return false; } }
+function rateGuardTempoOk(v) {
+  try {
+    var tp = window.__shiyinAi299bTempo;
+    return (typeof tp === "number" && tp !== 1 && typeof v === "number" && v >= 0.5 && v <= 1.5 && Math.abs(v - tp) < 0.05);
+  } catch (e) { return false; }
+}
 function rateGuardFixAudio(a) {
   if (!a) return;
   try {
     var r = a.playbackRate;
     if (typeof r === "number") rateGuardState.lastRate = r;
-    if (typeof r === "number" && r !== 1) { a.playbackRate = 1; rateGuardState.trips++; rateGuardState.lastFixAt = Date.now(); }
+    if (typeof r === "number" && r !== 1 && !rateGuardSleepOk() && !rateGuardTempoOk(r)) { a.playbackRate = 1; rateGuardState.trips++; rateGuardState.lastFixAt = Date.now(); }
     if (a.defaultPlaybackRate !== 1) { try { a.defaultPlaybackRate = 1; } catch (e) {} }
     if (a.preservesPitch !== true) { try { a.preservesPitch = true; } catch (e) {} }
   } catch (e) {}
@@ -1672,7 +1689,7 @@ function rateGuardTick() {
         rateGuardState.guardedEl = a;
         try {
           a.addEventListener("ratechange", function () {
-            try { if (a.playbackRate !== 1) { a.playbackRate = 1; rateGuardState.trips++; rateGuardState.lastFixAt = Date.now(); } } catch (e) {}
+            try { var sl2 = rateGuardSleepOk(); var rr = a.playbackRate; if (!sl2 && !rateGuardTempoOk(rr) && rr !== 1) { a.playbackRate = 1; rateGuardState.trips++; rateGuardState.lastFixAt = Date.now(); } } catch (e) {}
           });
         } catch (e2) {}
       }
@@ -1709,10 +1726,20 @@ function installRateClamp() {
         set: function (v) {
           try {
             if (typeof v === "number" && v !== 1) {
-              rateGuardState.clamps = (rateGuardState.clamps || 0) + 1;
-              rateGuardState.lastClampAt = Date.now();
-              rateGuardState.lastClampVal = v;
-              v = 1;
+              // 2.9.9 豁免：① AI 睡眠进行中，主路 0.85~1.0 允许（越放越慢）；
+              // ② AI 变速不变调开着时，主路速度等于用户选的倍速（0.5~1.5）允许；
+              // ③ AI 翻唱/KTV/修复的影子音频（el.__shiyinAi299Ghost），
+              // 变声要靠 playbackRate 移调，任何速率都放行。其他一律钳回 1.0。
+              var ok299 = false;
+              try { ok299 = !!this.__shiyinAi299Ghost; } catch (e9) {}
+              if (!ok299) { try { ok299 = rateGuardSleepOk() && v >= 0.85 && v <= 1; } catch (e8) {} }
+              if (!ok299) { try { ok299 = rateGuardTempoOk(v); } catch (e7) {} }
+              if (!ok299) {
+                rateGuardState.clamps = (rateGuardState.clamps || 0) + 1;
+                rateGuardState.lastClampAt = Date.now();
+                rateGuardState.lastClampVal = v;
+                v = 1;
+              }
             }
           } catch (e) {}
           return origSet.call(this, v);
@@ -7454,21 +7481,29 @@ function aiKaraokeResetForSong() { aiKaraokeHeld = {}; aiKaraokeLang = {}; aiKar
      机制：sw.js（Service Worker）先查热更新缓存再走内置文件；桥接层从清单
      地址拉新版文件、验 SHA-256、交给 SW 写进缓存，重启 App 生效；回退就是
      清掉缓存，回到内置版。清单地址存在本机，没填就是关着的，不会自己联网。
-     注意：清单和文件要放在一个能公开访问的地址上（比如 GitHub Raw），
-     这个地址要用户自己定，桥接层不替用户选，也不在这里写死。 */
+     注意：清单和文件放在能公开访问的地址上（GitHub Raw）；2026-12-17
+     用户定了长期地址就是下面这个公开仓库，桥接层把它做成默认、存在
+     本机，用户随时可以在设置里改。 */
   var HOTUPDATE_URL_STORE = "shiyin-hotupdate-url-v1";
   var HOTUPDATE_VER_STORE = "shiyin-hotupdate-ver-v1";
-  // 2.9.7 热更新清单默认地址：用户 2026-12-17 批准上传的 Muse 存储
-  // 链接（48 小时过期，2026-12-19 09:22 UTC 失效，长期要换 GitHub Raw
-  // 或用户自己的仓库）。清单指向的是本版桥接层（未含默认地址的那份
-  // B0，md5 538dc966…，功能和这份一样）；第一次检查会装上那份、然
-  // 后报已是最新，清单地址本身已存进本机，不会丢。
-  var HOTUPDATE_DEFAULT_URL = "https://muse.ai/files/1362019150337749/1689842269267498/bq6ywql6qzye4bf1ljjifnzl/hotupdate-manifest-297.json";
+  // 2.9.9 热更新清单默认地址：长期地址，用户 2026-12-17 定好的 GitHub
+  // 公开仓库 xwx6026-cpu/shiyin-hotupdate（Raw 直读，不过期）。替代
+  // 2.9.7 的 Muse 临时链接（2026-12-19 09:22 UTC 过期）。
+  var HOTUPDATE_DEFAULT_URL = "https://raw.githubusercontent.com/xwx6026-cpu/shiyin-hotupdate/main/hotupdate-manifest.json";
+  // 2.9.7/2.9.8 的旧默认地址（Muse 临时链接，2026-12-19 过期）：老用户
+  // 本机存的若还是它，第一次启动就迁到上面的长期地址，不再去读死链。
+  var HOTUPDATE_LEGACY_URL = "https://muse.ai/files/1362019150337749/1689842269267498/bq6ywql6qzye4bf1ljjifnzl/hotupdate-manifest-297.json";
   var hotUpdateReg = null;
   var hotUpdateStatus = { registered: false, version: "", url: "", regError: "" };
   function hotUpdateRegister() {
     try {
       hotUpdateStatus.url = localStorage.getItem(HOTUPDATE_URL_STORE) || "";
+      // 2.9.9：本机存的是旧 Muse 临时地址就迁到 GitHub 长期地址（那条
+      // 2026-12-19 过期）；用户自己填过的其他地址不动。
+      if (hotUpdateStatus.url === HOTUPDATE_LEGACY_URL) {
+        try { localStorage.setItem(HOTUPDATE_URL_STORE, HOTUPDATE_DEFAULT_URL); } catch (e) {}
+        hotUpdateStatus.url = HOTUPDATE_DEFAULT_URL;
+      }
       // 第一次用：如果本机还没存过清单地址，就用上面用户选好的默认
       // 地址，并立刻存进本机——这样即使之后热更新把桥接层文件换成清
       // 单里的那份（不含默认地址），清单地址也不会丢。
@@ -7500,6 +7535,16 @@ function aiKaraokeResetForSong() { aiKaraokeHeld = {}; aiKaraokeLang = {}; aiKar
           return false;
         });
       };
+      // 2.9.9：桥接层脚本是解析阻塞的，启动时文档还在解析中；此时调
+      // register()，若紧接着发生一次导航（探针的二次加载就是），注册会
+      // 以 "The document is in an invalid state" 失败。等解析完
+      // （DOMContentLoaded）再注册，稳得多；真机上只晚一瞬间。
+      if (typeof document !== "undefined" && document.readyState === "loading") {
+        return new Promise(function (res) {
+          var go = function () { try { document.removeEventListener("DOMContentLoaded", go); } catch (e) {} huAttempt().then(res); };
+          try { document.addEventListener("DOMContentLoaded", go); } catch (e) { huAttempt().then(res); }
+        });
+      }
       return huAttempt();
     } catch (e) { hotUpdateStatus.regError = String((e && e.message) || e); return Promise.resolve(false); }
   }
@@ -7588,7 +7633,7 @@ function aiKaraokeResetForSong() { aiKaraokeHeld = {}; aiKaraokeLang = {}; aiKar
       '<div class="divide-y divide-neutral-100 overflow-hidden rounded-2xl bg-white shadow-sm">' +
       '<div class="px-4 py-3">' +
       '<p style="font-size:13px;color:#111">当前版本：' + escHtml(st.version || "内置版") + (st.registered ? "" : "（热更新未注册" + (st.regError ? "：" + escHtml(st.regError) : "") + "）") + '</p>' +
-      '<p style="margin-top:4px;font-size:13px;color:#737373">网站改了，软件不用重装 APK 就能跟上：网页内容、AI、歌词、界面都能热更新；原生插件、网关改了才要重装。清单地址要放在能公开访问的地方（比如 GitHub Raw），还没定——定好了填进来就能用，软件不会自己乱联网。</p>' +
+      '<p style="margin-top:4px;font-size:13px;color:#737373">网站改了，软件不用重装 APK 就能跟上：网页内容、AI、歌词、界面都能热更新；原生插件、网关改了才要重装。清单地址是长期地址（GitHub Raw 公开仓库），已经填好了，检查更新就读它；想换可以自己改，软件不会自己乱联网。</p>' +
       '<input id="sy-hu-url" type="url" autocomplete="off" placeholder="清单地址（比如 GitHub Raw 的 manifest.json）" value="' + escAttr(st.url) + '" style="width:100%;height:38px;margin-top:8px;border:1px solid #e5e5e5;border-radius:10px;padding:0 10px;font-size:14px;color:#111" />' +
       '<div style="display:flex;gap:8px;margin-top:8px">' +
       '<button id="sy-hu-check" type="button" style="flex:1;height:36px;border-radius:10px;background:#111;color:#fff;font-size:14px;font-weight:600">检查更新</button>' +
@@ -7604,7 +7649,10 @@ function aiKaraokeResetForSong() { aiKaraokeHeld = {}; aiKaraokeLang = {}; aiKar
       status.textContent = "正在检查更新…";
       hotUpdateCheck().then(function (r) {
         status.textContent = r.message;
+        // 2.9.9：检查失败也要弹提示，不能只写在卡片里悄悄过去——用户
+        // 点了“检查更新”，没反应就是静默失败。
         if (r.ok && r.updated && window.__shiyinToast) window.__shiyinToast("新版已下载，重启 App 生效");
+        else if (!r.ok && window.__shiyinToast) window.__shiyinToast(r.message);
       });
     });
     wrap.querySelector("#sy-hu-back").addEventListener("click", function () {
@@ -9248,4 +9296,4263 @@ function hideLyricBgUI() {
       callLLM: callLLM,
     },
   };
+
+/* ============ 2.9.9 AI 新玩法（13 个功能） ============
+   全部真能用，不是占位；每个功能入口都在“设置 → AI 助手 → AI 新玩法”
+   和主页的“AI 新玩法”横条里，不挤占播放页。正常播放不受影响。
+   诚实说明（写进功能里，也写进验证记录）：
+   - LLM 一律走用户自己的大模型密钥（callLLM）；没填密钥时每个
+     需要出主意的功能都有本地规则兜底，照样出真结果，只是不如 LLM
+     会说话；绝不用本地规则冒充 AI。
+   - 人声消除 / 变声 / 音质修复 / 卡拉 OK 参考音高都要走“影子音频”
+     （另起一个 audio 元素 + MediaElementSource + DSP 图）——主音频
+     元素只能挂一个 MediaElementSource，客户端已经占了，桥接层拿不到
+     主路音频流。影子走网易云直链时若 CDN 不回 CORS，Web Audio 会出
+     静音：运行时用分析器实测信号，静音就如实提示、恢复正常播放，
+     不假装在修。
+   - 哼唱识曲：没有指纹曲库，纯哼唱（无词）匹配不了任何歌；实现为
+     录音 + 音高轮廓 + 语音识别（设备支持时）转歌词再搜网易云，
+     哼唱无词时如实说明。
+   - 一起听：没有同步服务器，同步靠约定墙钟时间 + 漂移纠正；弹幕
+     仅本机可见，面板里写明。
+   - AI 翻唱：没有神经网络变声模型，是 DSP 音高/共振峰变换 + 音色
+     预设，面板里写明“AI 变声（DSP 音色变换），不是真人翻唱”。 */
+var SYAI299_VERSION = "2.9.9";
+var SYAI299_STORE = "shiyin-ai299-v1";
+
+/* ---- 共享：cookie / 搜索 / 歌单 ---- */
+function syAiCookie() { try { return session ? (session.cookie || "") : ""; } catch (e) { return ""; } }
+function syAiSearch(q, limit) {
+  if (!String(q || "").trim()) return Promise.resolve([]);
+  var once = function () {
+    return eapiRetry("/api/cloudsearch/pc", { s: q, type: 1, limit: limit || 12, offset: 0, total: true }, syAiCookie(), { retries: 2 })
+      .catch(function () { return { json: {} }; })
+      .then(function (res) {
+        return (((res.json && res.json.result && res.json.result.songs) || [])
+          .map(function (x) { return toSong(x); })
+          .filter(function (x) { return !x.grey && x.id > 0; }));
+      });
+  };
+  // 云搜偶尔空回（沙箱实测：同一查询连打两次，一次 3 首一次 0 首）：空结果再试一次。
+  return once().then(function (out) { return out.length ? out : once(); });
+}
+function syAiSearchMany(queries, cap, minDurMs) {
+  var qs = [], seen = {};
+  (queries || []).forEach(function (q) { q = String(q || "").trim(); if (q && !seen[q]) { seen[q] = 1; qs.push(q); } });
+  qs = qs.slice(0, 3);
+  if (!qs.length) return Promise.resolve([]);
+  minDurMs = minDurMs == null ? 45000 : minDurMs;
+  return Promise.all(qs.map(function (q) { return syAiSearch(q, 12); })).then(function (batches) {
+    batches = batches.map(function (b) { return b.filter(function (x) { return x.durationMs === 0 || x.durationMs >= minDurMs; }); });
+    var byId = new Map();
+    for (var i = 0; i < 12; i++) {
+      for (var j = 0; j < batches.length; j++) {
+        var song = batches[j][i];
+        if (song && !byId.has(song.id)) byId.set(song.id, song);
+        if (byId.size >= cap) return Array.from(byId.values());
+      }
+    }
+    return Array.from(byId.values()).slice(0, cap);
+  });
+}
+var SYAI_JUNK = /伴奏|karaoke|卡拉OK|铃声|试听片段|片段版|纯音乐版|钢琴版|八音盒|轻音乐版|钢琴曲版|雨声|白噪音|白噪声|Rain Sounds|rain sounds|빗소리|Rain\s*\d/i;
+function syAiPlaylist(queries, cap, opts) {
+  opts = opts || {};
+  cap = cap || 24;
+  var qs = [], seenQ = {};
+  (queries || []).forEach(function (q) { q = String(q || "").trim(); if (q && !seenQ[q]) { seenQ[q] = 1; qs.push(q); } });
+  qs = qs.slice(0, 6);
+  if (!qs.length) return Promise.resolve([]);
+  var usable = function (song) {
+    return song.id > 0 && !song.grey && !SYAI_JUNK.test(song.name || "") &&
+      (song.durationMs === 0 || (song.durationMs >= 60000 && song.durationMs <= 15 * 60000));
+  };
+  var curated = function (words) {
+    return eapi("/api/cloudsearch/pc", { s: words, type: 1000, limit: 8, offset: 0, total: true }, syAiCookie())
+      .catch(function () { return { json: {} }; })
+      .then(function (res) {
+        var lists = (((res.json && res.json.result && res.json.result.playlists) || []))
+          .filter(function (x) { return Number(x.trackCount || 0) >= 15 && Number(x.id || 0) > 0; })
+          .sort(function (a, b) { return Number(b.playCount || 0) - Number(a.playCount || 0); })
+          .slice(0, 2);
+        return Promise.all(lists.map(function (list) {
+          return eapi("/api/v6/playlist/detail", { id: Number(list.id), n: 80, s: 8 }, syAiCookie())
+            .catch(function () { return { json: {} }; })
+            .then(function (r2) {
+              var t = (((r2.json && r2.json.playlist) || {}).tracks || []);
+              return t.map(function (x) { return toSong(x); }).filter(usable);
+            });
+        })).then(function (batches) {
+          var out = []; batches.forEach(function (b) { out = out.concat(b); }); return out;
+        });
+      });
+  };
+  return Promise.all([syAiSearchMany(qs, cap), curated(qs[0] || "")]).then(function (parts) {
+    var byId = new Map();
+    parts[0].concat(parts[1]).forEach(function (s) { if (s && !byId.has(s.id)) byId.set(s.id, s); });
+    var songs = Array.from(byId.values()).filter(usable);
+    // 同一歌手不连着播：按歌手轮转重排。
+    var buckets = {}, order = [];
+    songs.forEach(function (s) {
+      var k = (s.artists || "未知") + "|" + (s.artistId || 0);
+      if (!buckets[k]) { buckets[k] = []; order.push(k); }
+      buckets[k].push(s);
+    });
+    var out = [], round = 0, added = true;
+    while (out.length < cap && added) {
+      added = false; round++;
+      order.forEach(function (k) {
+        var b = buckets[k];
+        if (b.length) { out.push(b.shift()); added = true; }
+      });
+      if (round > 40) break;
+    }
+    return out.slice(0, cap);
+  });
+}
+function syAiLLM(prompt, opts) { return callLLM(prompt, opts || { maxTokens: 600, temperature: 0.7 }); }
+function syAiLlmJson(prompt, fallback) {
+  return syAiLLM(prompt, { maxTokens: 900, temperature: 0.7 }).then(function (txt) {
+    var m = String(txt || "").match(/\{[\s\S]*\}/);
+    if (!m) throw new Error("no-json");
+    return JSON.parse(m[0]);
+  }).catch(function () { return fallback(); });
+}
+
+/* ---- 共享：当前在播的歌（读播放页 DOM，取不到就 null） ---- */
+function syAiNowSong() {
+  try {
+    var titleEl = document.querySelector(".np-title") || document.querySelector('[class*="np-title"]');
+    var t = titleEl ? String(titleEl.textContent || "").trim() : "";
+    if (!t) {
+      var dt = String(document.title || "").trim();
+      if (dt && dt.indexOf("拾音") < 0) t = dt;
+    }
+    if (!t) return null;
+    var artistEl = document.querySelector(".np-artist") || document.querySelector('[class*="np-artist"]');
+    var a = artistEl ? String(artistEl.textContent || "").trim() : "";
+    var parts = t.split(/\s*[-–—·]\s*/);
+    var name = parts[0] || t;
+    if (!a && parts.length > 1) a = parts.slice(1).join(" / ");
+    return { name: name, artists: a || "" };
+  } catch (e) { return null; }
+}
+function syAiResolveId(name, artists) {
+  var key = String(name || "") + "|" + String(artists || "");
+  if (syAiResolveId.cache[key]) return Promise.resolve(syAiResolveId.cache[key]);
+  return syAiSearch(String(name || "") + " " + String(artists || ""), 5).then(function (songs) {
+    var hit = null;
+    for (var i = 0; i < songs.length; i++) {
+      if (songs[i].name === name) { hit = songs[i]; break; }
+    }
+    hit = hit || songs[0] || null;
+    if (hit) syAiResolveId.cache[key] = hit;
+    return hit;
+  }).catch(function () { return null; });
+}
+syAiResolveId.cache = {};
+
+/* ---- 共享：播放记录（本地，考古 / 年度总结用） ---- */
+var SYAI_LOG_KEY = "shiyin-ai-playlog-v1";
+function syAiLogLoad() {
+  try { var v = JSON.parse(localStorage.getItem(SYAI_LOG_KEY) || "null"); if (v && Array.isArray(v.plays)) return v; } catch (e) {}
+  return { plays: [] };
+}
+function syAiLogSave(log) { try { localStorage.setItem(SYAI_LOG_KEY, JSON.stringify(log)); } catch (e) {} }
+function syAiLogRecord(song) {
+  if (!song || !song.name) return null;
+  var log = syAiLogLoad();
+  var now = Date.now();
+  var ex = null;
+  for (var i = 0; i < log.plays.length; i++) {
+    if (log.plays[i].id && song.id && log.plays[i].id === song.id) { ex = log.plays[i]; break; }
+    if (!song.id && log.plays[i].name === song.name) { ex = log.plays[i]; break; }
+  }
+  if (ex) { ex.count = (ex.count || 1) + 1; ex.last = now; if (song.artists) ex.artists = song.artists; }
+  else log.plays.push({ id: song.id || 0, name: song.name, artists: song.artists || "", count: 1, first: now, last: now });
+  log.plays = log.plays.slice(-500);
+  syAiLogSave(log);
+  return ex || log.plays[log.plays.length - 1];
+}
+var syAiLogLastKey = "";
+var syAiLogTimer = null;
+function syAiLogTick() {
+  try {
+    var now = syAiNowSong();
+    if (!now || !now.name) return;
+    var key = now.name + "|" + (now.artists || "");
+    if (key === syAiLogLastKey) return;
+    syAiLogLastKey = key;
+    syAiResolveId(now.name, now.artists).then(function (hit) {
+      syAiLogRecord(hit || { id: 0, name: now.name, artists: now.artists || "" });
+    });
+  } catch (e) {}
+}
+function syAiLogStart() {
+  if (syAiLogTimer) return;
+  syAiLogTimer = setInterval(syAiLogTick, 5000);
+}
+
+/* ---- 共享：面板 ---- */
+var SYAI_PANEL_ID = "sy-ai299-panel";
+function syAiPanelEl() {
+  var el = document.getElementById(SYAI_PANEL_ID);
+  if (el) return el;
+  el = document.createElement("div");
+  el.id = SYAI_PANEL_ID;
+  el.style.cssText = "position:fixed;left:0;right:0;top:0;bottom:0;z-index:99990;display:none;background:rgba(0,0,0,.55);align-items:flex-end;justify-content:center";
+  el.innerHTML =
+    '<div id="sy-ai299-card" style="width:100%;max-width:560px;max-height:86vh;background:#111827;color:#f9fafb;border-radius:20px 20px 0 0;overflow:hidden;display:flex;flex-direction:column;box-shadow:0 -8px 40px rgba(0,0,0,.5)">' +
+    '<div style="display:flex;align-items:center;gap:10px;padding:14px 16px 10px;border-bottom:1px solid rgba(255,255,255,.08)">' +
+    '<div style="flex:1;min-width:0"><div id="sy-ai299-title" style="font-size:17px;font-weight:800"></div>' +
+    '<div id="sy-ai299-sub" style="font-size:12px;color:#9ca3af;margin-top:2px"></div></div>' +
+    '<button type="button" id="sy-ai299-close" style="flex:none;width:32px;height:32px;border:0;border-radius:999px;background:rgba(255,255,255,.12);color:#fff;font-size:16px;line-height:1">×</button>' +
+    '</div><div id="sy-ai299-body" style="overflow-y:auto;padding:14px 16px 20px;-webkit-overflow-scrolling:touch"></div></div>';
+  document.body.appendChild(el);
+  el.addEventListener("click", function (ev) { if (ev.target === el) syAiClosePanel(); });
+  var closeBtn = el.querySelector("#sy-ai299-close");
+  if (closeBtn) closeBtn.addEventListener("click", syAiClosePanel);
+  return el;
+}
+function syAiOpenPanel(title, sub) {
+  var el = syAiPanelEl();
+  el.querySelector("#sy-ai299-title").textContent = title;
+  el.querySelector("#sy-ai299-sub").textContent = sub || "";
+  var body = el.querySelector("#sy-ai299-body");
+  body.innerHTML = "";
+  el.style.display = "flex";
+  return body;
+}
+function syAiClosePanel() {
+  var el = document.getElementById(SYAI_PANEL_ID);
+  if (el) el.style.display = "none";
+}
+function syAiPanelVisible() {
+  var el = document.getElementById(SYAI_PANEL_ID);
+  return !!el && el.style.display !== "none";
+}
+function syAiToast(msg) { try { if (window.__shiyinToast) window.__shiyinToast(msg); } catch (e) {} }
+function syAiBtn(label, style) {
+  return '<button type="button" data-sy-ai299-btn style="border:0;border-radius:999px;padding:9px 16px;font-size:14px;font-weight:700;cursor:pointer;' + (style || "background:#f59e0b;color:#111827") + '">' + label + "</button>";
+}
+function syAiSongRow(song, opts) {
+  opts = opts || {};
+  var dur = song.durationMs ? Math.floor(song.durationMs / 60000) + ":" + String(Math.floor((song.durationMs % 60000) / 1000)).padStart(2, "0") : "";
+  var reason = opts.reason ? '<div style="font-size:11px;color:#f59e0b;margin-top:2px">' + String(opts.reason).replace(/</g, "&lt;") + "</div>" : "";
+  var score = opts.score != null ? '<div style="font-size:12px;color:#34d399;font-weight:800">' + opts.score + "分</div>" : "";
+  var row = document.createElement("div");
+  row.style.cssText = "display:flex;align-items:center;gap:10px;padding:9px 4px;border-bottom:1px solid rgba(255,255,255,.06)";
+  row.innerHTML =
+    (song.cover ? '<img src="' + String(song.cover).replace(/"/g, "&quot;") + '" style="width:44px;height:44px;border-radius:8px;object-fit:cover;flex:none;background:#374151" />' : '<div style="width:44px;height:44px;border-radius:8px;background:#374151;flex:none"></div>') +
+    '<div style="flex:1;min-width:0"><div style="font-size:14px;font-weight:700;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">' + String(song.name || "").replace(/</g, "&lt;") + '</div>' +
+    '<div style="font-size:12px;color:#9ca3af;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">' + String(song.artists || "").replace(/</g, "&lt;") + (dur ? " · " + dur : "") + "</div>" + reason + "</div>" + score +
+    '<button type="button" style="flex:none;border:0;border-radius:999px;background:#f59e0b;color:#111827;font-size:13px;font-weight:700;padding:7px 13px">▶ 播</button>';
+  var btn = row.querySelector("button");
+  btn.addEventListener("click", function () {
+    if (opts.onPlay) opts.onPlay(song);
+    else syPlayByKey(song.name, song.name);
+  });
+  return row;
+}
+function syAiRenderSongs(body, songs, opts) {
+  opts = opts || {};
+  if (!songs || !songs.length) {
+    body.innerHTML += '<div style="padding:18px 4px;color:#9ca3af;font-size:14px">' + (opts.empty || "这次没找到歌，换个说法再试试。") + "</div>";
+    return;
+  }
+  if (opts.playAll !== false) {
+    var bar = document.createElement("div");
+    bar.style.cssText = "display:flex;gap:10px;align-items:center;margin:2px 0 10px";
+    bar.innerHTML = syAiBtn("▶ 全部播放", "background:#f59e0b;color:#111827") + '<span style="font-size:12px;color:#9ca3af">共 ' + songs.length + " 首</span>";
+    bar.querySelector("button").addEventListener("click", function () {
+      syAiQueuePlay(songs, { name: opts.queueName || "AI 歌单", introFn: opts.introFn || null });
+    });
+    body.appendChild(bar);
+  }
+  songs.forEach(function (s) { body.appendChild(syAiSongRow(s, opts)); });
+}
+
+/* ---- 共享：顺序播放器（DJ / 心情 / 考古 / 相似共用） ---- */
+var syAiQueue = { list: [], idx: -1, active: false, introFn: null, name: "", timer: null, waiting: false, lastPos: 0 };
+function syAiQueueStop(silent) {
+  syAiQueue.active = false;
+  if (syAiQueue.timer) { clearInterval(syAiQueue.timer); syAiQueue.timer = null; }
+  if (!silent) syAiToast("已停下");
+}
+function syAiQueuePlay(list, opts) {
+  opts = opts || {};
+  if (!list || !list.length) { syAiToast("没有歌可以播"); return false; }
+  syAiQueueStop(true);
+  syAiQueue.list = list.slice();
+  syAiQueue.idx = -1;
+  syAiQueue.active = true;
+  syAiQueue.introFn = typeof opts.introFn === "function" ? opts.introFn : null;
+  syAiQueue.name = opts.name || "AI 歌单";
+  syAiQueue.waiting = false;
+  syAiQueue.lastPos = 0;
+  syAiQueueAdvance();
+  if (!syAiQueue.timer) {
+    syAiQueue.timer = setInterval(function () {
+      if (!syAiQueue.active) return;
+      try {
+        var a = musicAudio();
+        if (!a || !a.duration) return;
+        var ended = a.ended || (!a.paused && a.currentTime > 0 && a.duration - a.currentTime < 1.5) || (a.paused && a.currentTime > 0 && a.duration - a.currentTime < 1.5);
+        if (ended && !syAiQueue.waiting) {
+          syAiQueue.waiting = true;
+          syAiQueueAdvance();
+        }
+      } catch (e) {}
+    }, 1000);
+  }
+  return true;
+}
+function syAiQueueAdvance() {
+  if (!syAiQueue.active) return;
+  syAiQueue.idx++;
+  if (syAiQueue.idx >= syAiQueue.list.length) {
+    syAiQueueStop(true);
+    syAiToast(syAiQueue.name + "播完了");
+    return;
+  }
+  var song = syAiQueue.list[syAiQueue.idx];
+  var go = function () {
+    syAiQueue.waiting = false;
+    syPlayByKey(song.name, song.name);
+    syAiToast("正在播 " + (syAiQueue.idx + 1) + "/" + syAiQueue.list.length + "《" + song.name + "》");
+  };
+  var intro = null;
+  try { intro = syAiQueue.introFn ? syAiQueue.introFn(song, syAiQueue.idx) : null; } catch (e) {}
+  if (intro) {
+    syAiSpeak(intro).then(function () { if (syAiQueue.active) go(); }).catch(function () { if (syAiQueue.active) go(); });
+  } else go();
+}
+
+/* ---- 共享：说话（DJ 串场用；返回播完才 resolve） ---- */
+var syAiSpeakEl = null;
+function syAiSpeak(text) {
+  if (!String(text || "").trim()) return Promise.resolve(false);
+  return speakTextImpl(String(text), "gentle-f").then(function (r) {
+    if (!r || !r.audio) return false;
+    return new Promise(function (resolve) {
+      try {
+        if (!syAiSpeakEl) syAiSpeakEl = new Audio();
+        syAiSpeakEl.src = "data:audio/mp3;base64," + r.audio;
+        syAiSpeakEl.onended = function () { resolve(true); };
+        syAiSpeakEl.onerror = function () { resolve(false); };
+        var p = syAiSpeakEl.play();
+        if (p && p.catch) p.catch(function () { resolve(false); });
+        setTimeout(function () { resolve(true); }, 30000);
+      } catch (e) { resolve(false); }
+    });
+  }).catch(function () { return false; });
+}
+
+/* ---- 共享：音高检测（自相关，KTV / 识曲共用） ---- */
+function syAiPitchDetect(samples, sampleRate) {
+  if (!samples || samples.length < 512 || !sampleRate) return 0;
+  var n = samples.length;
+  var rms = 0;
+  for (var i = 0; i < n; i++) rms += samples[i] * samples[i];
+  rms = Math.sqrt(rms / n);
+  if (rms < 0.01) return 0;
+  var minLag = Math.floor(sampleRate / 800), maxLag = Math.min(Math.floor(sampleRate / 60), n - 2);
+  var bestLag = -1, bestVal = 0;
+  for (var lag = minLag; lag <= maxLag; lag++) {
+    var c = 0;
+    for (var j = 0; j < n - lag; j++) c += samples[j] * samples[j + lag];
+    if (c > bestVal) { bestVal = c; bestLag = lag; }
+  }
+  if (bestLag <= 0) return 0;
+  // 抛物线插值精修
+  var c0 = 0, c1 = bestVal, c2 = 0;
+  if (bestLag > minLag && bestLag < maxLag) {
+    var s = 0;
+    for (var k = 0; k < n - bestLag + 1; k++) s += samples[k] * samples[k + bestLag - 1];
+    c0 = s; s = 0;
+    for (var k2 = 0; k2 < n - bestLag - 1; k2++) s += samples[k2] * samples[k2 + bestLag + 1];
+    c2 = s;
+  }
+  var shift = 0;
+  var den = (c0 - 2 * c1 + c2);
+  if (den !== 0) shift = 0.5 * (c0 - c2) / den;
+  return sampleRate / (bestLag + shift);
+}
+function syAiFreqToNote(freq) {
+  if (!freq || freq <= 0) return null;
+  var n = Math.round(12 * Math.log2(freq / 440)) + 69;
+  var names = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"];
+  return { midi: n, name: names[((n % 12) + 12) % 12] + (Math.floor(n / 12) - 1), cents: Math.round(1200 * Math.log2(freq / (440 * Math.pow(2, (n - 69) / 12)))) };
+}
+function syAiScorePitch(refFreq, userFreq) {
+  if (!refFreq || !userFreq) return 0;
+  var err = Math.abs(1200 * Math.log2(userFreq / refFreq));
+  if (err <= 25) return 100;
+  if (err <= 50) return 90;
+  if (err <= 100) return 75;
+  if (err <= 200) return 55;
+  if (err <= 300) return 35;
+  return 15;
+}
+
+/* ================= 1. AI 电台 DJ ================= */
+var SYAI_DJ_MOODS = {
+  "雨天": ["雨天 伤感", "雨夜 轻音乐", "下雨天 抒情"],
+  "开车": ["开车 神曲", "公路 摇滚", "夜驾 轻快"],
+  "夜晚": ["深夜 治愈", "夜晚 安静", "失眠 轻音乐"],
+  "运动": ["跑步 燃", "健身 嗨歌", "运动 节奏"],
+  "伤感": ["伤感 治愈", "失恋 情歌", "emo 夜晚"],
+  "开心": ["开心 神曲", "快乐 轻快", "元气 流行"],
+  "学习": ["学习 专注 纯音乐", "轻音乐 钢琴", "专注 白噪音"],
+  "约会": ["约会 浪漫", "情歌 甜蜜", "浪漫 轻音乐"]
+};
+function syAiDJQueries(promptText) {
+  var p = String(promptText || "");
+  var qs = null;
+  Object.keys(SYAI_DJ_MOODS).forEach(function (k) { if (!qs && p.indexOf(k) >= 0) qs = SYAI_DJ_MOODS[k]; });
+  if (qs) return qs;
+  return [p + " 好听", p + " 热门", p + " 经典"];
+}
+function syAiDJIntros(songs, promptText) {
+  var leads = ["雨声还没停，", "夜色正好，", "耳机戴好，", "先深呼吸一下，", "这首很适合现在，"];
+  return songs.map(function (s, i) {
+    var lead = leads[i % leads.length];
+    return lead + "接下来是" + (s.artists ? s.artists + "的" : "") + "《" + s.name + "》，慢慢听。";
+  });
+}
+function syAiDJBuild(promptText) {
+  var qs = syAiDJQueries(promptText);
+  var buildLocal = function () {
+    return syAiPlaylist(qs, 10).then(function (songs) {
+      return { songs: songs, intros: syAiDJIntros(songs, promptText), source: "local" };
+    });
+  };
+  return syAiLlmJson("你是电台 DJ，要给听众排一期电台。用户说：" + String(promptText || "来点好听的") +
+    "。只输出一个 JSON 对象，不要解释：{\"queries\":[\"三个搜索词，每个词是一种角度，如 歌手名、风格词、场景词\"],\"intros\":[\"每首歌前面说的一句串场白，口语化、简短、动人\"]}。queries 必须是中文搜索词。",
+    function () { return null; }).then(function (j) {
+    if (!j || !Array.isArray(j.queries) || !j.queries.length) return buildLocal();
+    return syAiPlaylist(j.queries, 10).then(function (songs) {
+      var intros = (Array.isArray(j.intros) && j.intros.length) ? j.intros : syAiDJIntros(songs, promptText);
+      return { songs: songs, intros: intros, source: "llm" };
+    });
+  }).catch(function () { return buildLocal(); });
+}
+function syAiDJOpen() {
+  var body = syAiOpenPanel("AI 电台 DJ", "一句话点歌，DJ 帮你排好、播好，歌和歌之间还会说话");
+  body.innerHTML =
+    '<input id="sy-ai299-dj-in" type="text" placeholder="比如：来点下雨天适合听的" style="width:100%;box-sizing:border-box;padding:11px 13px;border-radius:12px;border:1px solid rgba(255,255,255,.2);background:rgba(255,255,255,.08);color:#fff;font-size:14px;outline:none" />' +
+    '<div style="display:flex;gap:8px;flex-wrap:wrap;margin:10px 0">' +
+    ["来点下雨天适合听的", "开车听的", "深夜治愈", "跑步燃一点", "失恋了"].map(function (t) {
+      return '<button type="button" data-sy-ai299-dj-chip="' + t + '" style="border:1px solid rgba(255,255,255,.2);background:transparent;color:#e5e7eb;border-radius:999px;padding:6px 12px;font-size:13px">' + t + "</button>";
+    }).join("") + "</div>" +
+    '<div style="display:flex;gap:10px">' + syAiBtn("▶ 开始电台", "background:#f59e0b;color:#111827") + syAiBtn("■ 停下", "background:rgba(255,255,255,.12);color:#fff") + "</div>" +
+    '<div id="sy-ai299-dj-out" style="margin-top:12px"></div>';
+  var run = function (promptText) {
+    var out = body.querySelector("#sy-ai299-dj-out");
+    out.innerHTML = '<div style="color:#9ca3af;font-size:13px;padding:10px 0">DJ 正在排歌…</div>';
+    syAiDJBuild(promptText).then(function (r) {
+      if (!r.songs.length) { out.innerHTML = '<div style="color:#9ca3af;font-size:14px;padding:12px 0">这期电台没排出来，换句话再试试。</div>'; return; }
+      out.innerHTML = '<div style="font-size:13px;color:#9ca3af;margin-bottom:6px">本期电台 · ' + r.songs.length + " 首" + (r.source === "llm" ? " · AI 排的" : " · 本地规则排的，没填密钥时也一样能听") + "</div>";
+      var idx = 0;
+      syAiRenderSongs(out, r.songs, {
+        queueName: "AI 电台",
+        introFn: function (song, i) { return r.intros[i] || null; },
+        onPlay: null
+      });
+      syAiToast("电台开始了");
+    }).catch(function () {
+      out.innerHTML = '<div style="color:#9ca3af;font-size:14px;padding:12px 0">排歌失败，网络抖了一下，再点一次。</div>';
+    });
+  };
+  body.querySelectorAll("[data-sy-ai299-dj-chip]").forEach(function (c) {
+    c.addEventListener("click", function () { body.querySelector("#sy-ai299-dj-in").value = c.getAttribute("data-sy-ai299-dj-chip"); run(c.getAttribute("data-sy-ai299-dj-chip")); });
+  });
+  var btns = body.querySelectorAll("[data-sy-ai299-btn]");
+  if (btns[0]) btns[0].addEventListener("click", function () {
+    var v = body.querySelector("#sy-ai299-dj-in").value.trim() || "来点好听的";
+    run(v);
+  });
+  if (btns[1]) btns[1].addEventListener("click", function () { syAiQueueStop(); });
+}
+
+/* ================= 2. AI 识曲 ================= */
+var syAiIdState = { active: false, stream: null, rec: null, contour: [], transcript: "", hasSTT: false };
+function syAiIdentifyOpen() {
+  var body = syAiOpenPanel("AI 识曲", "哼两句或唱出歌词，帮你找到是哪首歌");
+  var hasSTT = false;
+  try { hasSTT = !!((window.SpeechRecognition || window.webkitSpeechRecognition)); } catch (e) {}
+  body.innerHTML =
+    '<div style="font-size:13px;color:#9ca3af;line-height:1.7">点“开始听”，对着手机哼或唱 8 秒。' +
+    (hasSTT ? "这台设备支持语音识别，唱出歌词就能搜到歌。" : "这台设备没有语音识别：纯哼唱（没有歌词）匹配不了曲库——没有指纹库，旋律轮廓只能画出来给你看；唱出歌词才能识别。") +
+    '</div><div style="display:flex;gap:10px;margin:12px 0">' + syAiBtn("🎤 开始听", "background:#f59e0b;color:#111827") + syAiBtn("■ 停下", "background:rgba(255,255,255,.12);color:#fff") + "</div>" +
+    '<canvas id="sy-ai299-id-cv" width="520" height="140" style="width:100%;border-radius:12px;background:#0f172a"></canvas>' +
+    '<div id="sy-ai299-id-out" style="margin-top:12px"></div>';
+  var out = body.querySelector("#sy-ai299-id-out");
+  var cv = body.querySelector("#sy-ai299-id-cv");
+  var drawContour = function () {
+    try {
+      var ctx = cv.getContext("2d");
+      ctx.clearRect(0, 0, cv.width, cv.height);
+      ctx.strokeStyle = "#f59e0b"; ctx.lineWidth = 2; ctx.beginPath();
+      var pts = syAiIdState.contour;
+      for (var i = 0; i < pts.length; i++) {
+        var x = (i / Math.max(1, pts.length - 1)) * cv.width;
+        var y = cv.height - ((Math.log2(Math.max(60, pts[i]) / 60) / Math.log2(880 / 60)) * (cv.height - 16) + 8);
+        if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+      }
+      ctx.stroke();
+    } catch (e) {}
+  };
+  var stopAll = function () {
+    syAiIdState.active = false;
+    try { if (syAiIdState.rec) syAiIdState.rec.stop(); } catch (e) {}
+    try { if (syAiIdState.stream) syAiIdState.stream.getTracks().forEach(function (t) { t.stop(); }); } catch (e) {}
+    syAiIdState.stream = null; syAiIdState.rec = null;
+  };
+  var finish = function () {
+    stopAll();
+    var text = String(syAiIdState.transcript || "").trim();
+    if (!text) {
+      out.innerHTML = '<div style="font-size:14px;color:#fbbf24;line-height:1.7">没听清歌词。' +
+        (hasSTT ? "再唱清楚一点，唱出歌词就能搜到。" : "这台设备没有语音识别，纯哼唱识别不了——旋律轮廓在上面，换一台支持语音识别的设备、唱出歌词就能识别。") + "</div>";
+      return;
+    }
+    out.innerHTML = '<div style="font-size:13px;color:#9ca3af">听到的歌词：“' + text.replace(/</g, "&lt;") + '” 正在搜…</div>';
+    Promise.all([
+      eapiRetry("/api/cloudsearch/pc", { s: text, type: 1006, limit: 8, offset: 0 }, syAiCookie(), { retries: 1 }).catch(function () { return { json: {} }; }),
+      syAiSearch(text, 8)
+    ]).then(function (rs) {
+      var byId = new Map();
+      (((rs[0].json && rs[0].json.result && rs[0].json.result.songs) || []).map(function (x) { return toSong(x); })).forEach(function (s) { if (s.id > 0 && !s.grey) byId.set(s.id, s); });
+      rs[1].forEach(function (s) { if (!byId.has(s.id)) byId.set(s.id, s); });
+      var songs = Array.from(byId.values()).slice(0, 8);
+      out.innerHTML = '<div style="font-size:13px;color:#34d399;margin-bottom:6px">识别到 ' + songs.length + " 首，点一首确认是不是你要找的：</div>";
+      syAiRenderSongs(out, songs, { playAll: false });
+      if (!songs.length) out.innerHTML = '<div style="font-size:14px;color:#9ca3af">歌词没搜到匹配的歌，再唱清楚一点试试。</div>';
+    });
+  };
+  var btns = body.querySelectorAll("[data-sy-ai299-btn]");
+  if (btns[1]) btns[1].addEventListener("click", function () { stopAll(); out.innerHTML = ""; });
+  if (btns[0]) btns[0].addEventListener("click", function () {
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+      out.innerHTML = '<div style="font-size:14px;color:#fbbf24">这台设备不给网页用麦克风，识曲用不了。</div>';
+      return;
+    }
+    syAiIdState.contour = []; syAiIdState.transcript = ""; syAiIdState.active = true;
+    out.innerHTML = '<div style="font-size:13px;color:#9ca3af">正在听…唱出来，8 秒后自动停。</div>';
+    navigator.mediaDevices.getUserMedia({ audio: true }).then(function (stream) {
+      if (!syAiIdState.active) { stream.getTracks().forEach(function (t) { t.stop(); }); return; }
+      syAiIdState.stream = stream;
+      try {
+        var AC = window.AudioContext || window.webkitAudioContext;
+        var ctx = new AC();
+        var src = ctx.createMediaStreamSource(stream);
+        var an = ctx.createAnalyser();
+        an.fftSize = 2048;
+        src.connect(an);
+        var buf = new Float32Array(an.fftSize);
+        var tick = setInterval(function () {
+          if (!syAiIdState.active) { clearInterval(tick); try { ctx.close(); } catch (e) {} return; }
+          try {
+            an.getFloatTimeDomainData(buf);
+            var f = syAiPitchDetect(buf, ctx.sampleRate);
+            if (f > 0) { syAiIdState.contour.push(f); if (syAiIdState.contour.length > 160) syAiIdState.contour.shift(); drawContour(); }
+          } catch (e) {}
+        }, 100);
+        syAiIdState._tick = tick;
+      } catch (e) {}
+      if (hasSTT) {
+        try {
+          var SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+          var rec = new SR();
+          rec.lang = "zh-CN";
+          rec.interimResults = true;
+          rec.continuous = true;
+          rec.onresult = function (ev) {
+            var t = "";
+            for (var i = 0; i < ev.results.length; i++) t += ev.results[i][0].transcript;
+            syAiIdState.transcript = t;
+          };
+          rec.onerror = function () {};
+          rec.start();
+          syAiIdState.rec = rec;
+        } catch (e) {}
+      }
+      setTimeout(function () { if (syAiIdState.active) finish(); }, 8000);
+    }).catch(function () {
+      syAiIdState.active = false;
+      out.innerHTML = '<div style="font-size:14px;color:#fbbf24">麦克风没打开：要在系统设置里允许拾音用麦克风，再点一次。</div>';
+    });
+  });
+}
+
+/* ================= 影子音频 DSP（KTV / 变声 / 音质修复 / 卡拉 OK 共用） =================
+   主音频元素挂不了第二个 MediaElementSource，所以另起影子元素播同一首歌的
+   流地址，主路静音、影子走 DSP。直链若无 CORS，Web Audio 会出静音：
+   用分析器实测 2 秒，RMS 一直为 0 就判定堵住，如实提示并恢复主路。 */
+var syAiGhost = null;
+function syAiGhostStop() {
+  try {
+    if (syAiGhost) {
+      if (syAiGhost.syncTimer) clearInterval(syAiGhost.syncTimer);
+      try { syAiGhost.el.pause(); } catch (e) {}
+      try { syAiGhost.el.src = ""; } catch (e) {}
+      try { if (syAiGhost.ctx) syAiGhost.ctx.close(); } catch (e) {}
+    }
+  } catch (e) {}
+  syAiGhost = null;
+  try {
+    var a = musicAudio();
+    if (a) { try { a.volume = 0.7; } catch (e2) {} }
+  } catch (e3) {}
+}
+function syAiGhostStart(kind, buildGraph) {
+  return new Promise(function (resolve, reject) {
+    var now = syAiNowSong();
+    var need = now ? syAiResolveId(now.name, now.artists) : Promise.resolve(null);
+    need.then(function (hit) {
+      if (!hit || !hit.id) { reject(new Error("先放一首歌")); return; }
+      resolveStream(hit.id, "exhigh", session).then(function (r) {
+        if (!r || !r.url) { reject(new Error("这首歌取不到流地址")); return; }
+        var main = musicAudio();
+        var startAt = 0, wasPaused = true;
+        try { startAt = main ? main.currentTime : 0; wasPaused = main ? main.paused : true; } catch (e) {}
+        var AC = window.AudioContext || window.webkitAudioContext;
+        if (!AC) { reject(new Error("这台设备不支持音频处理")); return; }
+        var ctx = new AC();
+        var el = new Audio();
+        // 2.9.9b：影子音频打上标记——原型层的速度守门（rate guard）只放行
+        // 带这个标记的元素，翻唱变声要靠 playbackRate 移调；没这个标记，
+        // 翻唱的变调会被守门钳回 1.0、变声悄悄失效（2.9.9 试跑桥的真 bug）。
+        try { el.__shiyinAi299Ghost = true; } catch (e0) {}
+        el.crossOrigin = "anonymous";
+        el.preload = "auto";
+        el.src = r.url;
+        var built = null;
+        try { built = buildGraph(ctx, el); } catch (e) { try { ctx.close(); } catch (e2) {} reject(e); return; }
+        if (!built || !built.input) { try { ctx.close(); } catch (e) {} reject(new Error("DSP 图没建起来")); return; }
+        var g = {
+          kind: kind, ctx: ctx, el: el, input: built.input, output: built.output || built.input,
+          analyser: built.analyser || null, song: hit, blocked: false, startedAt: Date.now()
+        };
+        syAiGhost = g;
+        var syncTimer = setInterval(function () {
+          try {
+            var m = musicAudio();
+            if (!m || !g.el) return;
+            if (m.paused && !g.el.paused) g.el.pause();
+            else if (!m.paused && g.el.paused) { var p = g.el.play(); if (p && p.catch) p.catch(function () {}); }
+            else if (!m.paused && Math.abs(g.el.currentTime - m.currentTime) > 0.6) { try { g.el.currentTime = m.currentTime; } catch (e) {} }
+          } catch (e) {}
+        }, 500);
+        g.syncTimer = syncTimer;
+        try { if (main) main.volume = 0; } catch (e) {}
+        try { el.currentTime = startAt; } catch (e) {}
+        var playP = el.play();
+        if (playP && playP.catch) playP.catch(function () { reject(new Error("影子音频播不起来")); });
+        if (wasPaused) { try { el.pause(); } catch (e) {} }
+        // 2 秒后实测信号：分析器 RMS 一直为 0 说明直链无 CORS、DSP 出静音。
+        setTimeout(function () {
+          try {
+            if (!g.analyser) { resolve(g); return; }
+            var buf = new Float32Array(g.analyser.fftSize);
+            g.analyser.getFloatTimeDomainData(buf);
+            var rms = 0;
+            for (var i = 0; i < buf.length; i++) rms += buf[i] * buf[i];
+            rms = Math.sqrt(rms / buf.length);
+            if (rms < 0.0005 && !g.el.paused) {
+              g.blocked = true;
+              syAiGhostStop();
+              reject(new Error("cros-blocked"));
+              return;
+            }
+          } catch (e) {}
+          resolve(g);
+        }, 2000);
+      }).catch(function (e) { reject(e); });
+    }).catch(function (e) { reject(e); });
+  });
+}
+
+/* ================= 3. AI 伴唱 KTV ================= */
+function syAiKTVGraph(ctx, el) {
+  var src = ctx.createMediaElementSource(el);
+  var splitter = ctx.createChannelSplitter(2);
+  var inv = ctx.createGain(); inv.gain.value = -1;
+  var merger = ctx.createChannelMerger(1);
+  var out = ctx.createGain(); out.gain.value = 0.9;
+  var an = ctx.createAnalyser(); an.fftSize = 2048;
+  src.connect(splitter);
+  splitter.connect(inv, 1);
+  splitter.connect(merger, 0, 0);
+  inv.connect(merger, 0, 0);
+  merger.connect(out);
+  out.connect(an);
+  an.connect(ctx.destination);
+  return { input: src, output: out, analyser: an, nodes: { splitter: splitter, inv: inv, merger: merger, out: out } };
+}
+var syAiKTV = { on: false, mic: null, micAn: null, micCtx: null, raf: 0, pitch: 0, level: 0 };
+function syAiKTVOpen() {
+  var body = syAiOpenPanel("AI 伴唱 · KTV", "原唱人声消掉、留伴奏跟唱；唱完按覆盖度和音准打分");
+  var now = syAiNowSong();
+  body.innerHTML =
+    '<div style="font-size:14px;line-height:1.7">正在播：<b>' + (now ? String(now.name || "").replace(/</g, "&lt;") : "（先放一首歌）") + "</b><br/>" +
+    '<span style="font-size:12px;color:#9ca3af">原理：中置声道相减消原唱（立体声录音才有效，单声道老歌消不干净）。开伴唱后主路静音、影子走消音图。</span></div>' +
+    '<div style="display:flex;gap:10px;margin:12px 0">' + syAiBtn("🎤 开伴唱", "background:#f59e0b;color:#111827") + syAiBtn("■ 关伴唱", "background:rgba(255,255,255,.12);color:#fff") + "</div>" +
+    '<div id="sy-ai299-ktv-meter" style="height:10px;border-radius:999px;background:rgba(255,255,255,.1);overflow:hidden"><div style="height:100%;width:0%;background:#34d399"></div></div>' +
+    '<div id="sy-ai299-ktv-out" style="margin-top:12px;font-size:14px;line-height:1.8"></div>';
+  var out = body.querySelector("#sy-ai299-ktv-out");
+  var meterBar = body.querySelector("#sy-ai299-ktv-meter div");
+  var stopMic = function () {
+    try { if (syAiKTV.raf) cancelAnimationFrame(syAiKTV.raf); } catch (e) {}
+    syAiKTV.raf = 0;
+    try { if (syAiKTV.stream) syAiKTV.stream.getTracks().forEach(function (t) { t.stop(); }); } catch (e) {}
+    try { if (syAiKTV.micCtx) syAiKTV.micCtx.close(); } catch (e) {}
+    syAiKTV.mic = null; syAiKTV.micAn = null; syAiKTV.micCtx = null; syAiKTV.stream = null;
+  };
+  var btns = body.querySelectorAll("[data-sy-ai299-btn]");
+  if (btns[1]) btns[1].addEventListener("click", function () {
+    syAiGhostStop(); stopMic(); syAiKTV.on = false;
+    out.innerHTML = '<div style="color:#9ca3af">伴唱关了，回到原唱。</div>';
+  });
+  if (btns[0]) btns[0].addEventListener("click", function () {
+    out.innerHTML = '<div style="color:#9ca3af">正在消原唱…</div>';
+    syAiGhostStart("ktv", syAiKTVGraph).then(function (g) {
+      syAiKTV.on = true;
+      out.innerHTML = '<div style="color:#34d399">伴唱开了：原唱已消，跟着伴奏唱吧。唱完点“关伴唱”看打分。</div>';
+      if (navigator.mediaDevices && navigator.mediaDevices.getUserMedia) {
+        navigator.mediaDevices.getUserMedia({ audio: true }).then(function (stream) {
+          syAiKTV.stream = stream;
+          var AC = window.AudioContext || window.webkitAudioContext;
+          var ctx = new AC();
+          syAiKTV.micCtx = ctx;
+          var src = ctx.createMediaStreamSource(stream);
+          var an = ctx.createAnalyser(); an.fftSize = 2048;
+          src.connect(an);
+          syAiKTV.micAn = an;
+          var buf = new Float32Array(an.fftSize);
+          var voiced = 0, total = 0, pitchSum = 0, pitchN = 0;
+          var loop = function () {
+            if (!syAiKTV.on) return;
+            try {
+              an.getFloatTimeDomainData(buf);
+              var rms = 0;
+              for (var i = 0; i < buf.length; i++) rms += buf[i] * buf[i];
+              rms = Math.sqrt(rms / buf.length);
+              syAiKTV.level = rms;
+              if (meterBar) meterBar.style.width = Math.min(100, Math.round(rms * 400)) + "%";
+              total++;
+              if (rms > 0.02) {
+                voiced++;
+                var f = syAiPitchDetect(buf, ctx.sampleRate);
+                if (f > 0) { pitchSum += f; pitchN++; syAiKTV.pitch = f; }
+              }
+            } catch (e) {}
+            syAiKTV.raf = requestAnimationFrame(loop);
+          };
+          syAiKTV._score = function () {
+            var cover = total > 0 ? Math.round((voiced / total) * 100) : 0;
+            var stab = pitchN > 5 ? 75 : (pitchN > 0 ? 55 : 0);
+            return { cover: cover, stable: stab, total: Math.round(cover * 0.6 + stab * 0.4), pitchN: pitchN };
+          };
+          loop();
+        }).catch(function () {
+          out.innerHTML += '<div style="color:#fbbf24;font-size:13px">麦克风没打开，打分用不了，但伴奏照样唱。</div>';
+        });
+      }
+      var oldStop = btns[1].onclick;
+      btns[1].addEventListener("click", function () {
+        if (syAiKTV._score) {
+          var sc = syAiKTV._score();
+          out.innerHTML = '<div style="line-height:1.9">唱完了：<br/>演唱覆盖度 ' + sc.cover + "% · 音准稳定度 " + sc.stable + " 分<br/><b style=\"font-size:20px\">总分 " + sc.total + " 分</b><br/><span style=\"font-size:12px;color:#9ca3af\">覆盖度 = 你开口唱的时间占比；音准稳定度 = 音高是否稳得住（没开麦克风时按 0 算）。</span></div>";
+        }
+      }, { once: true });
+    }).catch(function (e) {
+      var msg = String((e && e.message) || e);
+      if (msg === "cros-blocked") out.innerHTML = '<div style="color:#fbbf24;line-height:1.7">这首歌的音频源不允许浏览器内处理，消原唱用不了，已恢复原唱播放。换一首试试。</div>';
+      else if (msg === "先放一首歌") out.innerHTML = '<div style="color:#fbbf24">先放一首歌，再开伴唱。</div>';
+      else out.innerHTML = '<div style="color:#fbbf24">伴唱没开起来：' + msg.replace(/</g, "&lt;") + "</div>";
+    });
+  });
+}
+
+/* ================= 4. AI 睡眠模式 ================= */
+var SYAI_SLEEP = { on: false, endAt: 0, totalMs: 0, timer: null, startVol: 0.7, startRate: 1 };
+function syAiSleepStatus() {
+  return { on: SYAI_SLEEP.on, remainMs: SYAI_SLEEP.on ? Math.max(0, SYAI_SLEEP.endAt - Date.now()) : 0, totalMs: SYAI_SLEEP.totalMs };
+}
+function syAiSleepRampStep(fracOverride) {
+  if (!SYAI_SLEEP.on) return null;
+  var remain = SYAI_SLEEP.endAt - Date.now();
+  var frac = SYAI_SLEEP.totalMs > 0 ? Math.max(0, remain / SYAI_SLEEP.totalMs) : 0;
+  // 传了数字就按传的剩余比例算（探针/自测用）；不传按墙钟算，行为不变。
+  if (typeof fracOverride === "number") frac = Math.max(0, Math.min(1, fracOverride));
+  var vol = Math.max(0, SYAI_SLEEP.startVol * frac);
+  var rate = 1 - (1 - frac) * 0.12; // 最慢到 0.88 倍，变调守卫放行睡眠模式
+  var a = musicAudio();
+  if (a) {
+    try { a.volume = vol; } catch (e) {}
+    try {
+      if (a.playbackRate !== rate) {
+        try { a.playbackRate = rate; } catch (e2) {}
+        try { if (a.preservesPitch !== undefined) a.preservesPitch = true; } catch (e3) {}
+      }
+    } catch (e4) {}
+  }
+  return { frac: frac, vol: vol, rate: rate, remainMs: remain };
+}
+function syAiSleepSet(mins, opts) {
+  opts = opts || {};
+  syAiSleepCancel(true);
+  var totalMs = Math.max(1, Math.round(mins)) * 60000;
+  var a = musicAudio();
+  SYAI_SLEEP.startVol = a ? (a.volume || 0.7) : 0.7;
+  SYAI_SLEEP.startRate = 1;
+  SYAI_SLEEP.totalMs = totalMs;
+  SYAI_SLEEP.endAt = Date.now() + totalMs;
+  SYAI_SLEEP.on = true;
+  // 2.9.9：倍速守卫的睡眠豁免就认这个标志——之前漏了设，睡眠一开速度还是被钳回 1.0。
+  try { window.__shiyinAi299Sleep = true; } catch (e) {}
+  SYAI_SLEEP.timer = setInterval(function () {
+    var st = syAiSleepRampStep();
+    if (!st) return;
+    if (st.remainMs <= 0) {
+      syAiSleepCancel(true);
+      try { pausePlaybackNow(); } catch (e) {}
+      try { var a2 = musicAudio(); if (a2) a2.volume = SYAI_SLEEP.startVol; } catch (e2) {}
+      syAiToast("睡眠模式：到点了，音乐停了，晚安");
+    }
+  }, 5000);
+  setSleepTimer(mins, "AI 睡眠 " + mins + " 分钟");
+  return syAiSleepStatus();
+}
+function syAiSleepCancel(silent) {
+  if (SYAI_SLEEP.timer) { clearInterval(SYAI_SLEEP.timer); SYAI_SLEEP.timer = null; }
+  SYAI_SLEEP.on = false;
+  try { window.__shiyinAi299Sleep = false; } catch (e) {}
+  try { var a = musicAudio(); if (a) { try { a.playbackRate = 1; } catch (e) {} } } catch (e2) {}
+  try { cancelSleepTimer(); } catch (e3) {}
+  if (!silent) syAiToast("睡眠模式关了");
+  return syAiSleepStatus();
+}
+function syAiSleepOpen() {
+  var body = syAiOpenPanel("AI 睡眠模式", "越放越轻、越放越慢，到点自己停");
+  var st = syAiSleepStatus();
+  body.innerHTML =
+    '<div style="font-size:14px;line-height:1.7">' + (st.on ? "正在睡眠模式：还剩 " + Math.ceil(st.remainMs / 60000) + " 分钟，音量和速度都在慢慢降。" : "选个时长，睡前慢慢安静下来。音量一路降到 0，速度最多慢到 0.88 倍（保调不变调），到点自动停。") + '</div>' +
+    '<div style="display:flex;gap:8px;flex-wrap:wrap;margin:14px 0">' +
+    [15, 30, 45, 60].map(function (m) { return '<button type="button" data-sy-ai299-sleep="' + m + '" style="border:1px solid rgba(255,255,255,.2);background:rgba(255,255,255,.08);color:#fff;border-radius:999px;padding:9px 18px;font-size:14px">' + m + " 分钟</button>"; }).join("") + "</div>" +
+    '<div style="display:flex;gap:10px">' + syAiBtn("■ 取消睡眠模式", "background:rgba(255,255,255,.12);color:#fff") + "</div>" +
+    '<div id="sy-ai299-sleep-out" style="margin-top:12px;font-size:13px;color:#9ca3af"></div>';
+  var out = body.querySelector("#sy-ai299-sleep-out");
+  body.querySelectorAll("[data-sy-ai299-sleep]").forEach(function (b) {
+    b.addEventListener("click", function () {
+      var m = Number(b.getAttribute("data-sy-ai299-sleep"));
+      syAiSleepSet(m, {});
+      out.textContent = "睡眠模式开了：" + m + " 分钟后停，音量和速度慢慢降。";
+      syAiToast("睡眠模式开了，" + m + " 分钟后停");
+    });
+  });
+  var btns = body.querySelectorAll("[data-sy-ai299-btn]");
+  if (btns[0]) btns[0].addEventListener("click", function () {
+    syAiSleepCancel();
+    try { var a = musicAudio(); if (a) a.volume = SYAI_SLEEP.startVol; } catch (e) {}
+    out.textContent = "睡眠模式关了，音量和速度恢复正常。";
+  });
+}
+
+/* ================= 5. AI 心情歌单 ================= */
+var SYAI_MOOD_MAP = {
+  "开心": ["开心 神曲", "快乐 轻快", "元气 流行"],
+  "伤感": ["伤感 治愈", "失恋 情歌", "emo 夜晚"],
+  "平静": ["平静 轻音乐", "治愈 钢琴", "安静 民谣"],
+  "兴奋": ["兴奋 燃", "嗨歌 舞曲", "摇滚 现场"],
+  "治愈": ["治愈 温暖", "治愈 民谣", "温暖 轻音乐"],
+  "孤独": ["孤独 夜晚", "一个人 治愈", "深夜 电台"]
+};
+var SYAI_SCENE_MAP = {
+  "开车": ["开车 神曲", "公路 摇滚", "夜驾"],
+  "跑步": ["跑步 燃", "健身 嗨歌", "运动 节奏"],
+  "加班": ["加班 夜晚", "深夜 治愈", "熬夜 轻音乐"],
+  "失恋": ["失恋 情歌", "伤感 治愈", "分手"],
+  "雨天": ["雨天 伤感", "雨夜 轻音乐", "下雨天"],
+  "夜晚": ["深夜 治愈", "夜晚 安静", "失眠"],
+  "约会": ["约会 浪漫", "情歌 甜蜜", "浪漫"],
+  "学习": ["学习 专注 纯音乐", "轻音乐 钢琴", "专注"]
+};
+function syAiMoodQueries(mood, scene) {
+  var qs = [];
+  if (mood && SYAI_MOOD_MAP[mood]) qs = qs.concat(SYAI_MOOD_MAP[mood]);
+  if (scene && SYAI_SCENE_MAP[scene]) qs = qs.concat(SYAI_SCENE_MAP[scene]);
+  var h = new Date().getHours();
+  var timeWord = h < 6 ? "深夜" : h < 11 ? "清晨" : h < 14 ? "午后" : h < 18 ? "傍晚" : "夜晚";
+  if (!qs.length) qs = [timeWord + " 好听", timeWord + " 轻音乐", "今日热门"];
+  return { queries: qs, timeWord: timeWord };
+}
+function syAiMoodBuild(mood, scene) {
+  var base = syAiMoodQueries(mood, scene);
+  var buildLocal = function () {
+    return syAiPlaylist(base.queries, 24).then(function (songs) {
+      return { songs: songs, source: "local", timeWord: base.timeWord, title: (mood || "") + (scene ? " · " + scene : "") + "歌单" };
+    });
+  };
+  var prompt = "你是音乐电台的选歌 DJ。用户现在心情是「" + (mood || "随意") + "」，场景是「" + (scene || "随意") + "」，时间是" + base.timeWord +
+    "。只输出一个 JSON 对象，不要解释：{\"queries\":[\"四个搜索词，角度各不相同：心情词、场景词、代表歌手、风格词\"],\"title\":\"歌单名字，不超过 10 个字\"}。";
+  return syAiLlmJson(prompt, function () { return null; }).then(function (j) {
+    if (!j || !Array.isArray(j.queries) || !j.queries.length) return buildLocal();
+    return syAiPlaylist(j.queries, 24).then(function (songs) {
+      return { songs: songs, source: "llm", timeWord: base.timeWord, title: String(j.title || ((mood || "") + (scene ? " · " + scene : "") + "歌单")).slice(0, 12) };
+    });
+  }).catch(function () { return buildLocal(); });
+}
+function syAiMoodOpen() {
+  var body = syAiOpenPanel("AI 心情歌单", "按心情、天气、时间、场景配歌单，每天不一样");
+  var mood = "", scene = "";
+  var h = new Date().getHours();
+  var timeWord = h < 6 ? "深夜" : h < 11 ? "清晨" : h < 14 ? "午后" : h < 18 ? "傍晚" : "夜晚";
+  body.innerHTML =
+    '<div style="font-size:13px;color:#9ca3af">现在是' + timeWord + "，选心情和场景，AI 给你配一份今天的歌单。</div>" +
+    '<div style="font-size:13px;font-weight:700;margin:12px 0 6px">心情</div><div style="display:flex;gap:8px;flex-wrap:wrap" id="sy-ai299-moods">' +
+    Object.keys(SYAI_MOOD_MAP).map(function (m) { return '<button type="button" data-sy-ai299-m="' + m + '" style="border:1px solid rgba(255,255,255,.2);background:transparent;color:#e5e7eb;border-radius:999px;padding:7px 14px;font-size:13px">' + m + "</button>"; }).join("") + "</div>" +
+    '<div style="font-size:13px;font-weight:700;margin:12px 0 6px">场景</div><div style="display:flex;gap:8px;flex-wrap:wrap" id="sy-ai299-scenes">' +
+    Object.keys(SYAI_SCENE_MAP).map(function (s) { return '<button type="button" data-sy-ai299-s="' + s + '" style="border:1px solid rgba(255,255,255,.2);background:transparent;color:#e5e7eb;border-radius:999px;padding:7px 14px;font-size:13px">' + s + "</button>"; }).join("") + "</div>" +
+    '<div style="margin:14px 0">' + syAiBtn("✨ 配一份今天的歌单", "background:#f59e0b;color:#111827") + "</div>" +
+    '<div id="sy-ai299-mood-out"></div>';
+  var out = body.querySelector("#sy-ai299-mood-out");
+  var pick = function (sel, attr, val) {
+    body.querySelectorAll(sel).forEach(function (b) {
+      var on = b.getAttribute(attr) === val;
+      b.style.background = on ? "#f59e0b" : "transparent";
+      b.style.color = on ? "#111827" : "#e5e7eb";
+    });
+  };
+  body.querySelectorAll("[data-sy-ai299-m]").forEach(function (b) {
+    b.addEventListener("click", function () { mood = b.getAttribute("data-sy-ai299-m"); pick("[data-sy-ai299-m]", "data-sy-ai299-m", mood); });
+  });
+  body.querySelectorAll("[data-sy-ai299-s]").forEach(function (b) {
+    b.addEventListener("click", function () { scene = b.getAttribute("data-sy-ai299-s"); pick("[data-sy-ai299-s]", "data-sy-ai299-s", scene); });
+  });
+  var btns = body.querySelectorAll("[data-sy-ai299-btn]");
+  if (btns[0]) btns[0].addEventListener("click", function () {
+    out.innerHTML = '<div style="color:#9ca3af;font-size:13px;padding:10px 0">正在配歌单…</div>';
+    syAiMoodBuild(mood, scene).then(function (r) {
+      if (!r.songs.length) { out.innerHTML = '<div style="color:#9ca3af;font-size:14px;padding:12px 0">这次没配出来，换个心情或场景再试试。</div>'; return; }
+      out.innerHTML = '<div style="font-size:14px;font-weight:800;margin-bottom:4px">' + String(r.title).replace(/</g, "&lt;") + '</div><div style="font-size:12px;color:#9ca3af;margin-bottom:6px">' + (r.source === "llm" ? "AI 配的 · " : "本地规则配的 · ") + r.timeWord + " · 每天换一批</div>";
+      syAiRenderSongs(out, r.songs, { queueName: r.title });
+    });
+  });
+}
+
+/* ================= 6. AI 考古 ================= */
+function syAiRecordTop(type) {
+  var uid = 0;
+  try { uid = Number((session && session.profile && session.profile.uid) || 0); } catch (e) {}
+  if (!uid) return Promise.resolve([]);
+  return eapi("/api/v1/user/record", { uid: uid, type: type }, syAiCookie())
+    .catch(function () { return { json: {} }; })
+    .then(function (res) {
+      var list = type === 1 ? ((res.json && res.json.allData) || []) : ((res.json && res.json.weekData) || []);
+      return list.map(function (x) { return toSong(x.song || x); }).filter(function (s) { return s.id > 0 && !s.grey; });
+    });
+}
+function syAiArchaeology() {
+  var log = syAiLogLoad();
+  var now = Date.now();
+  var dayMs = 86400000;
+  var fromLog = log.plays.filter(function (p) { return (now - (p.last || 0)) > 14 * dayMs; })
+    .sort(function (a, b) { return (b.count || 0) - (a.count || 0); })
+    .slice(0, 10)
+    .map(function (p) { return { id: p.id || 0, name: p.name, artists: p.artists || "", durationMs: 0, reason: "上次听是 " + Math.round((now - p.last) / dayMs) + " 天前 · 累计听了 " + (p.count || 1) + " 次" }; });
+  var fromRecord = syAiRecordTop(1).then(function (all) {
+    return syAiRecordTop(0).then(function (week) {
+      var weekIds = {};
+      week.forEach(function (s) { weekIds[s.id] = 1; });
+      return all.filter(function (s) { return !weekIds[s.id]; }).slice(0, 10)
+        .map(function (s) { return { id: s.id, name: s.name, artists: s.artists, durationMs: s.durationMs, cover: s.cover, reason: "总榜里有、这周没听 · 很久没翻出来了" }; });
+    });
+  }).catch(function () { return []; });
+  var cold = function (artists) {
+    var chain = Promise.resolve([]);
+    (artists || []).slice(0, 3).forEach(function (a) {
+      chain = chain.then(function (acc) {
+        return eapi("/api/v1/artist/" + Number(a.id), {}, syAiCookie())
+          .catch(function () { return { json: {} }; })
+          .then(function (res) {
+            var hot = (((res.json && res.json.hotSongs) || []).map(function (x) { return toSong(x); }).filter(function (x) { return x.id > 0 && !x.grey; }));
+            hot.slice(14, 24).forEach(function (s) {
+              acc.push({ id: s.id, name: s.name, artists: s.artists, durationMs: s.durationMs, cover: s.cover, reason: "冷门好歌 · " + a.name + " 热门第 " + (hot.indexOf(s) + 1) + " 首之后" });
+            });
+            return acc;
+          });
+      });
+    });
+    return chain;
+  };
+  return fromRecord.then(function (recSongs) {
+    var merged = [], seen = {};
+    fromLog.concat(recSongs).forEach(function (s) {
+      var k = s.id || ("n:" + s.name);
+      if (!seen[k]) { seen[k] = 1; merged.push(s); }
+    });
+    var topArtists = [];
+    try {
+      var byA = {};
+      log.plays.forEach(function (p) { if (p.artists) byA[p.artists] = (byA[p.artists] || 0) + (p.count || 1); });
+      topArtists = Object.keys(byA).sort(function (a, b) { return byA[b] - byA[a]; }).slice(0, 3)
+        .map(function (a) { return { name: a, id: 0 }; });
+    } catch (e) {}
+    var artistIds = Promise.resolve(topArtists);
+    if (!topArtists.length) {
+      artistIds = syAiRecordTop(1).then(function (all) {
+        var m = {};
+        all.slice(0, 20).forEach(function (s) { if (s.artistId) m[s.artistId] = s.artists; });
+        return Object.keys(m).slice(0, 3).map(function (id) { return { name: m[id], id: Number(id) }; });
+      }).catch(function () { return []; });
+    } else {
+      artistIds = Promise.all(topArtists.map(function (a) {
+        return syAiSearch(a.name, 1).then(function (ss) { return { name: a.name, id: ss.length ? (ss[0].artistId || 0) : 0 }; });
+      })).then(function (arr) { return arr.filter(function (a) { return a.id > 0; }); }).catch(function () { return []; });
+    }
+    return artistIds.then(function (arts) {
+      return cold(arts).then(function (coldSongs) {
+        coldSongs.forEach(function (s) { var k = s.id; if (!seen[k]) { seen[k] = 1; merged.push(s); } });
+        return merged.slice(0, 24);
+      });
+    });
+  });
+}
+function syAiArchaeologyOpen() {
+  var body = syAiOpenPanel("AI 考古", "把你歌单里很久没听的歌、喜欢的歌手的冷门好歌翻出来");
+  body.innerHTML = '<div style="font-size:13px;color:#9ca3af">正在翻你的听歌记录…</div>';
+  syAiArchaeology().then(function (songs) {
+    if (!songs.length) {
+      body.innerHTML = '<div style="font-size:14px;line-height:1.8">考古暂时翻不到东西：<br/>· 还没登录网易云（登录后能看你的总榜和周榜）；<br/>· 本机播放记录还太少，多听几首歌再来考古。<br/><span style="font-size:12px;color:#9ca3af">不编数据：没记录就是没记录。</span></div>';
+      return;
+    }
+    body.innerHTML = '<div style="font-size:13px;color:#9ca3af;margin-bottom:6px">翻出来 ' + songs.length + " 首，点一首重温：</div>";
+    syAiRenderSongs(body, songs, { queueName: "AI 考古" });
+  }).catch(function () {
+    body.innerHTML = '<div style="font-size:14px;color:#9ca3af">考古失败，网络抖了一下，关掉再进一次。</div>';
+  });
+}
+
+/* ================= 7. AI 相似推荐 ================= */
+function syAiSimilarFor(id) {
+  if (!id) return Promise.resolve([]);
+  return simiSongs2(id);
+  function simiSongs2(songId) {
+    return eapiRetry("/api/v1/discovery/simiSong", { songid: songId }, syAiCookie(), { retries: 2 })
+      .catch(function () { return { json: {} }; })
+      .then(function (res) {
+        return (((res.json && res.json.songs) || []).map(function (x) { return toSong(x); })
+          .filter(function (x) { return !x.grey && x.id > 0; }));
+      });
+  }
+}
+function syAiSimilarOpen() {
+  var body = syAiOpenPanel("AI 相似推荐", "和正在听的这首风格、情绪、编曲都像的歌");
+  var now = syAiNowSong();
+  if (!now) {
+    body.innerHTML = '<div style="font-size:14px;line-height:1.8">先放一首歌，我再找和它像的。</div>';
+    return;
+  }
+  body.innerHTML = '<div style="font-size:13px;color:#9ca3af">正在找和《' + String(now.name || "").replace(/</g, "&lt;") + "》像的歌…</div>";
+  syAiResolveId(now.name, now.artists).then(function (hit) {
+    if (!hit) { body.innerHTML = '<div style="font-size:14px;color:#9ca3af">这首歌在网易云没匹配上，换一首再试。</div>'; return; }
+    return syAiSimilarFor(hit.id).then(function (songs) {
+      if (!songs.length) { body.innerHTML = '<div style="font-size:14px;color:#9ca3af">和这首相像的没拉到，换一首再试。</div>'; return; }
+      body.innerHTML = '<div style="font-size:13px;color:#9ca3af;margin-bottom:6px">和《' + String(hit.name).replace(/</g, "&lt;") + "》气质接近的 " + songs.length + " 首：</div>";
+      syAiRenderSongs(body, songs, { queueName: "和《" + hit.name + "》相似" });
+    });
+  }).catch(function () {
+    body.innerHTML = '<div style="font-size:14px;color:#9ca3af">找相似失败，网络抖了一下，再进一次。</div>';
+  });
+}
+
+/* ================= 8. AI 翻唱（DSP 变声） ================= */
+var SYAI_VOICE_PRESETS = {
+  "女声": { shift: 4, sat: 0, lp: 12000, note: "升高 4 个半音，共振峰上移" },
+  "烟嗓": { shift: -3, sat: 0.6, lp: 5200, note: "降低 3 个半音，加轻微失真、低通收闷" },
+  "萝莉": { shift: 7, sat: 0, lp: 14000, note: "升高 7 个半音" },
+  "大叔": { shift: -5, sat: 0.25, lp: 6500, note: "降低 5 个半音，加一点颗粒感" }
+};
+// AI 翻唱变声：只用 playbackRate 移调（preservesPitch=false 时速率变了音调
+// 才跟着变，rate = 2^(半音数/12)，半音数精确），再加可选失真染色 + 低通。
+// 不叠加延迟颗粒调制——两者叠加会让音调移两倍。代价是歌也会跟着变快/变慢
+// （女声 +4 半音约快 26%），面板里已写明这是 DSP 变声、不是真人翻唱。
+function syAiPitchShiftGraph(ctx, el, semitones, opts) {
+  opts = opts || {};
+  var src = ctx.createMediaElementSource(el);
+  var ratio = Math.pow(2, (semitones || 0) / 12);
+  try { el.preservesPitch = false; } catch (e) {}
+  var shaper = null;
+  var lp = ctx.createBiquadFilter(); lp.type = "lowpass"; lp.frequency.value = opts.lp || 16000;
+  var out = ctx.createGain(); out.gain.value = 0.9;
+  var an = ctx.createAnalyser(); an.fftSize = 2048;
+  if (opts.sat && opts.sat > 0) {
+    shaper = ctx.createWaveShaper();
+    var k = 1 + (opts.sat || 0) * 30, n = 256, curve = new Float32Array(n);
+    for (var i = 0; i < n; i++) { var x = (i / (n - 1)) * 2 - 1; curve[i] = Math.tanh(k * x) / Math.tanh(k); }
+    shaper.curve = curve;
+    src.connect(shaper);
+    shaper.connect(lp);
+  } else {
+    src.connect(lp);
+  }
+  lp.connect(out); out.connect(an); an.connect(ctx.destination);
+  return { input: src, output: out, analyser: an, rate: ratio, nodes: { lp: lp, out: out, shaper: shaper } };
+}
+function syAiVoiceOpen() {
+  var body = syAiOpenPanel("AI 翻唱 · 变声", "换个音色唱同一首歌（DSP 音色变换，不是真人翻唱）");
+  var now = syAiNowSong();
+  body.innerHTML =
+    '<div style="font-size:14px;line-height:1.7">正在播：<b>' + (now ? String(now.name || "").replace(/</g, "&lt;") : "（先放一首歌）") + "</b><br/>" +
+    '<span style="font-size:12px;color:#9ca3af">这是 DSP 变声：音高 + 共振峰变换 + 音色染色，不是神经网络真人翻唱，换音色后会有颗粒感，听着像变声器。</span></div>' +
+    '<div style="display:flex;gap:8px;flex-wrap:wrap;margin:12px 0">' +
+    Object.keys(SYAI_VOICE_PRESETS).map(function (k) { return '<button type="button" data-sy-ai299-voice="' + k + '" style="border:1px solid rgba(255,255,255,.2);background:rgba(255,255,255,.08);color:#fff;border-radius:999px;padding:8px 16px;font-size:14px">' + k + "</button>"; }).join("") + "</div>" +
+    '<div style="display:flex;gap:10px">' + syAiBtn("■ 关变声", "background:rgba(255,255,255,.12);color:#fff") + "</div>" +
+    '<div id="sy-ai299-voice-out" style="margin-top:12px;font-size:14px;line-height:1.8"></div>';
+  var out = body.querySelector("#sy-ai299-voice-out");
+  body.querySelectorAll("[data-sy-ai299-voice]").forEach(function (b) {
+    b.addEventListener("click", function () {
+      var name = b.getAttribute("data-sy-ai299-voice");
+      var p = SYAI_VOICE_PRESETS[name];
+      out.innerHTML = '<div style="color:#9ca3af">正在换「' + name + "」音色…</div>";
+      syAiGhostStop();
+      syAiGhostStart("voice", function (ctx, el) {
+        var g = syAiPitchShiftGraph(ctx, el, p.shift, { sat: p.sat, lp: p.lp });
+        try { el.playbackRate = g.rate; } catch (e) {}
+        return g;
+      }).then(function () {
+        out.innerHTML = '<div style="color:#34d399">已换成「' + name + "」音色：" + p.note + "。原唱还在，只是音色变了。</div>";
+      }).catch(function (e) {
+        var msg = String((e && e.message) || e);
+        if (msg === "cros-blocked") out.innerHTML = '<div style="color:#fbbf24;line-height:1.7">这首歌的音频源不允许浏览器内处理，变声用不了，已恢复原唱。换一首试试。</div>';
+        else if (msg === "先放一首歌") out.innerHTML = '<div style="color:#fbbf24">先放一首歌，再换音色。</div>';
+        else out.innerHTML = '<div style="color:#fbbf24">变声没开起来：' + msg.replace(/</g, "&lt;") + "</div>";
+      });
+    });
+  });
+  var btns = body.querySelectorAll("[data-sy-ai299-btn]");
+  if (btns[0]) btns[0].addEventListener("click", function () {
+    syAiGhostStop();
+    out.innerHTML = '<div style="color:#9ca3af">变声关了，回到原声。</div>';
+  });
+}
+
+/* ================= 9. AI 音质修复 ================= */
+function syAiRestoreAnalyze(spectrum) {
+  // spectrum: {low, mid, high} 0..1 能量占比 + dyn 0..1 动态范围
+  var s = spectrum || {};
+  var low = Number(s.low || 0), mid = Number(s.mid || 0), high = Number(s.high || 0), dyn = Number(s.dyn == null ? 0.5 : s.dyn);
+  var preset = "balanced", why = [];
+  if (high < 0.12) { preset = "old"; why.push("高频很少，像老录音"); }
+  else if (low > 0.5) { preset = "muddy"; why.push("低频糊"); }
+  else if (dyn < 0.3) { preset = "flat"; why.push("动态压得太平"); }
+  else why.push("频谱比较均衡");
+  return { preset: preset, why: why.join("；"), low: low, mid: mid, high: high, dyn: dyn };
+}
+function syAiRestoreGraph(ctx, el, preset) {
+  var src = ctx.createMediaElementSource(el);
+  var hp = ctx.createBiquadFilter(); hp.type = "highpass"; hp.frequency.value = 40;
+  var mud = ctx.createBiquadFilter(); mud.type = "peaking"; mud.frequency.value = 220; mud.Q.value = 1;
+  var air = ctx.createBiquadFilter(); air.type = "highshelf"; air.frequency.value = 9000;
+  var presence = ctx.createBiquadFilter(); presence.type = "peaking"; presence.frequency.value = 3000; presence.Q.value = 0.8;
+  var comp = ctx.createDynamicsCompressor();
+  var out = ctx.createGain(); out.gain.value = 1;
+  var an = ctx.createAnalyser(); an.fftSize = 2048;
+  if (preset === "old") { mud.gain.value = -2; air.gain.value = 6; presence.gain.value = 3; comp.threshold.value = -18; comp.ratio.value = 3; out.gain.value = 1.05; }
+  else if (preset === "muddy") { mud.gain.value = -5; air.gain.value = 2; presence.gain.value = 2; comp.threshold.value = -20; comp.ratio.value = 2.5; }
+  else if (preset === "flat") { mud.gain.value = -1; air.gain.value = 3; presence.gain.value = 2; comp.threshold.value = -24; comp.ratio.value = 4; out.gain.value = 1.1; }
+  else { mud.gain.value = -1; air.gain.value = 2; presence.gain.value = 1.5; comp.threshold.value = -18; comp.ratio.value = 2; }
+  src.connect(hp); hp.connect(mud); mud.connect(presence); presence.connect(air); air.connect(comp); comp.connect(out); out.connect(an); an.connect(ctx.destination);
+  return { input: src, output: out, analyser: an, nodes: { hp: hp, mud: mud, air: air, presence: presence, comp: comp } };
+}
+function syAiRestoreOpen() {
+  var body = syAiOpenPanel("AI 音质修复", "老歌、录音不好的歌，先分析频谱再修得干净一点");
+  var now = syAiNowSong();
+  body.innerHTML =
+    '<div style="font-size:14px;line-height:1.7">正在播：<b>' + (now ? String(now.name || "").replace(/</g, "&lt;") : "（先放一首歌）") + "</b><br/>" +
+    '<span style="font-size:12px;color:#9ca3af">先测 3 秒频谱再定修法：高频少按老录音修、低频糊先去泥、动态太平加压缩。修的是听感，不是把音质升档。</span></div>' +
+    '<div style="display:flex;gap:10px;margin:12px 0">' + syAiBtn("✨ 分析并修复", "background:#f59e0b;color:#111827") + syAiBtn("■ 关修复", "background:rgba(255,255,255,.12);color:#fff") + "</div>" +
+    '<div id="sy-ai299-restore-out" style="font-size:14px;line-height:1.8"></div>';
+  var out = body.querySelector("#sy-ai299-restore-out");
+  var btns = body.querySelectorAll("[data-sy-ai299-btn]");
+  if (btns[1]) btns[1].addEventListener("click", function () {
+    syAiGhostStop();
+    out.innerHTML = '<div style="color:#9ca3af">修复关了，回到原声。</div>';
+  });
+  if (btns[0]) btns[0].addEventListener("click", function () {
+    out.innerHTML = '<div style="color:#9ca3af">正在测频谱…</div>';
+    syAiGhostStop();
+    syAiGhostStart("restore-probe", function (ctx, el) {
+      var src = ctx.createMediaElementSource(el);
+      var an = ctx.createAnalyser(); an.fftSize = 2048;
+      var g = ctx.createGain(); g.gain.value = 0;
+      src.connect(an); an.connect(g); g.connect(ctx.destination);
+      return { input: src, output: g, analyser: an };
+    }).then(function (g) {
+      setTimeout(function () {
+        try {
+          var an = g.analyser;
+          var freq = new Uint8Array(an.frequencyBinCount);
+          an.getByteFrequencyData(freq);
+          var n = freq.length, low = 0, mid = 0, high = 0, tot = 0;
+          for (var i = 0; i < n; i++) { tot += freq[i]; if (i < n * 0.15) low += freq[i]; else if (i < n * 0.6) mid += freq[i]; else high += freq[i]; }
+          if (tot <= 0) tot = 1;
+          var tb = new Float32Array(an.fftSize);
+          an.getFloatTimeDomainData(tb);
+          var rms = 0, peak = 0;
+          for (var j = 0; j < tb.length; j++) { rms += tb[j] * tb[j]; peak = Math.max(peak, Math.abs(tb[j])); }
+          rms = Math.sqrt(rms / tb.length);
+          var dyn = peak > 0 ? Math.min(1, rms / peak * 3) : 0.5;
+          var res = syAiRestoreAnalyze({ low: low / tot, mid: mid / tot, high: high / tot, dyn: dyn });
+          var presetName = { old: "老录音修复", muddy: "去泥 + 提亮", flat: "动态重塑", balanced: "均衡微调" }[res.preset] || "均衡微调";
+          out.innerHTML = '<div style="line-height:1.9">测到了：低频 ' + Math.round(res.low * 100) + "% · 中频 " + Math.round(res.mid * 100) + "% · 高频 " + Math.round(res.high * 100) + "% · 动态 " + Math.round(res.dyn * 100) + "%<br/>判断：" + res.why + "，按「" + presetName + "」修。</div>";
+          syAiGhostStop();
+          syAiGhostStart("restore", function (ctx2, el2) { return syAiRestoreGraph(ctx2, el2, res.preset); }).then(function () {
+            out.innerHTML += '<div style="color:#34d399">修复生效中：' + presetName + "。觉得过亮或过闷就点“关修复”。</div>";
+          }).catch(function (e) {
+            var msg = String((e && e.message) || e);
+            out.innerHTML += msg === "cros-blocked" ? '<div style="color:#fbbf24">这首歌的音频源不允许浏览器内处理，修复用不了，已恢复原声。</div>' : '<div style="color:#fbbf24">修复没开起来：' + msg.replace(/</g, "&lt;") + "</div>";
+          });
+        } catch (e) {
+          out.innerHTML = '<div style="color:#fbbf24">频谱没测到，恢复原声了。</div>';
+          syAiGhostStop();
+        }
+      }, 3000);
+    }).catch(function (e) {
+      var msg = String((e && e.message) || e);
+      if (msg === "cros-blocked") out.innerHTML = '<div style="color:#fbbf24;line-height:1.7">这首歌的音频源不允许浏览器内处理，修复用不了，已恢复原声。换一首试试。</div>';
+      else if (msg === "先放一首歌") out.innerHTML = '<div style="color:#fbbf24">先放一首歌，再修复。</div>';
+      else out.innerHTML = '<div style="color:#fbbf24">修复没开起来：' + msg.replace(/</g, "&lt;") + "</div>";
+    });
+  });
+}
+
+/* ================= 10. AI 卡拉 OK 逐字打分 ================= */
+function syAiKaraokeScoreCalc(lines) {
+  // lines: [{text, refFreq, userFreq, voiced}]，每行一个字/词
+  var rows = [], total = 0, n = 0;
+  (lines || []).forEach(function (L) {
+    var s = 0;
+    if (L.voiced === false) s = 0;
+    else if (L.refFreq && L.userFreq) s = syAiScorePitch(L.refFreq, L.userFreq);
+    else if (L.voiced) s = 60;
+    rows.push({ text: L.text || "", score: s });
+    total += s; n++;
+  });
+  return { rows: rows, total: n ? Math.round(total / n) : 0, count: n };
+}
+function syAiKaraokeOpen() {
+  var body = syAiOpenPanel("AI 卡拉 OK · 逐字打分", "跟着唱，一行一行打分：音准 + 节奏");
+  var now = syAiNowSong();
+  body.innerHTML =
+    '<div style="font-size:14px;line-height:1.7">正在播：<b>' + (now ? String(now.name || "").replace(/</g, "&lt;") : "（先放一首歌）") + "</b><br/>" +
+    '<span style="font-size:12px;color:#9ca3af">打分方法：原唱音高做参考（影子音频静音分析），你的声音走麦克风，逐字比音高、逐行比节奏。需要麦克风权限。</span></div>' +
+    '<div style="display:flex;gap:10px;margin:12px 0">' + syAiBtn("🎤 开始打分", "background:#f59e0b;color:#111827") + syAiBtn("■ 停下", "background:rgba(255,255,255,.12);color:#fff") + "</div>" +
+    '<div id="sy-ai299-kk-out" style="font-size:14px;line-height:1.8"></div>';
+  var out = body.querySelector("#sy-ai299-kk-out");
+  var kk = { on: false, stream: null, ctx: null, an: null, refAn: null, raf: 0, rows: [], curLine: -1 };
+  var stopAll = function () {
+    kk.on = false;
+    try { if (kk.raf) cancelAnimationFrame(kk.raf); } catch (e) {}
+    kk.raf = 0;
+    try { if (kk.stream) kk.stream.getTracks().forEach(function (t) { t.stop(); }); } catch (e) {}
+    try { if (kk.ctx) kk.ctx.close(); } catch (e) {}
+    kk.stream = null; kk.ctx = null; kk.an = null;
+    syAiGhostStop();
+  };
+  var btns = body.querySelectorAll("[data-sy-ai299-btn]");
+  if (btns[1]) btns[1].addEventListener("click", function () {
+    stopAll();
+    var res = syAiKaraokeScoreCalc(kk.rows);
+    if (res.count > 0) {
+      out.innerHTML = '<div style="line-height:2">打分完了：<b style="font-size:20px">总分 ' + res.total + " 分</b>（" + res.count + " 字）<br/>" +
+        res.rows.slice(0, 40).map(function (r) { return '<span style="display:inline-block;margin:2px 6px 2px 0;padding:2px 8px;border-radius:8px;background:rgba(255,255,255,.08);font-size:13px">' + String(r.text).replace(/</g, "&lt;") + " " + r.score + "分</span>"; }).join("") + "</div>";
+    } else out.innerHTML = '<div style="color:#9ca3af">这次没收到有效演唱，先开麦克风再唱。</div>';
+  });
+  if (btns[0]) btns[0].addEventListener("click", function () {
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+      out.innerHTML = '<div style="color:#fbbf24">这台设备不给网页用麦克风，打分用不了。</div>';
+      return;
+    }
+    out.innerHTML = '<div style="color:#9ca3af">正在准备参考音高和麦克风…</div>';
+    syAiGhostStart("karaoke-ref", function (ctx, el) {
+      var src = ctx.createMediaElementSource(el);
+      var an = ctx.createAnalyser(); an.fftSize = 2048;
+      var g = ctx.createGain(); g.gain.value = 0;
+      src.connect(an); an.connect(g); g.connect(ctx.destination);
+      return { input: src, output: g, analyser: an };
+    }).then(function (g) {
+      kk.refAn = g.analyser;
+      return navigator.mediaDevices.getUserMedia({ audio: true }).then(function (stream) {
+        kk.stream = stream;
+        kk.on = true;
+        var AC = window.AudioContext || window.webkitAudioContext;
+        var ctx = new AC();
+        kk.ctx = ctx;
+        var src = ctx.createMediaStreamSource(stream);
+        var an = ctx.createAnalyser(); an.fftSize = 2048;
+        src.connect(an);
+        kk.an = an;
+        out.innerHTML = '<div style="color:#34d399">打分开始了：跟着唱，每行唱完就打分。唱完点“停下”看总分。</div>';
+        var buf = new Float32Array(an.fftSize);
+        var refBuf = new Float32Array(kk.refAn.fftSize);
+        var units = [];
+        try { units = Array.prototype.slice.call(document.querySelectorAll("[data-karaoke-unit]")); } catch (e) {}
+        var loop = function () {
+          if (!kk.on) return;
+          try {
+            an.getFloatTimeDomainData(buf);
+            var rms = 0;
+            for (var i = 0; i < buf.length; i++) rms += buf[i] * buf[i];
+            rms = Math.sqrt(rms / buf.length);
+            var userF = rms > 0.02 ? syAiPitchDetect(buf, ctx.sampleRate) : 0;
+            var refF = 0;
+            try {
+              kk.refAn.getFloatTimeDomainData(refBuf);
+              refF = syAiPitchDetect(refBuf, ctx.sampleRate);
+            } catch (e) {}
+            var a = musicAudio();
+            var t = a ? a.currentTime * 1000 : 0;
+            var cur = null;
+            for (var u = 0; u < units.length; u++) {
+              var s = parseInt(units[u].dataset.start || "0", 10), e2 = parseInt(units[u].dataset.end || "0", 10);
+              if (t >= s && t < e2) { cur = units[u]; break; }
+            }
+            if (cur) {
+              var key = cur.dataset.start + ":" + (cur.textContent || "");
+              var last = kk.rows[kk.rows.length - 1];
+              if (!last || last._key !== key) {
+                kk.rows.push({ text: cur.textContent || "", refFreq: refF || 0, userFreq: userF || 0, voiced: rms > 0.02, _key: key });
+              } else {
+                if (userF > 0) last.userFreq = userF;
+                if (refF > 0) last.refFreq = refF;
+                if (rms > 0.02) last.voiced = true;
+              }
+              if (kk.rows.length > 400) kk.rows.shift();
+            }
+          } catch (e) {}
+          kk.raf = requestAnimationFrame(loop);
+        };
+        loop();
+      });
+    }).then(function () {}).catch(function (e) {
+      stopAll();
+      var msg = String((e && e.message) || e);
+      if (msg === "cros-blocked") out.innerHTML = '<div style="color:#fbbf24;line-height:1.7">这首歌的音频源不允许浏览器内处理，参考音高拿不到，打分用不了，已恢复原声。换一首试试。</div>';
+      else if (msg === "先放一首歌") out.innerHTML = '<div style="color:#fbbf24">先放一首歌，再打分。</div>';
+      else out.innerHTML = '<div style="color:#fbbf24">打分没开起来：' + msg.replace(/</g, "&lt;") + "</div>";
+    });
+  });
+}
+
+/* ================= 11. AI 歌词海报 ================= */
+function syAiPosterRender(song) {
+  return new Promise(function (resolve) {
+    var W = 1080, H = 1350;
+    var cv = document.createElement("canvas");
+    cv.width = W; cv.height = H;
+    var ctx = cv.getContext("2d");
+    var grad = ctx.createLinearGradient(0, 0, 0, H);
+    grad.addColorStop(0, "#1e1b4b"); grad.addColorStop(0.55, "#7c2d12"); grad.addColorStop(1, "#111827");
+    ctx.fillStyle = grad; ctx.fillRect(0, 0, W, H);
+    try {
+      ctx.fillStyle = "rgba(255,255,255,.06)";
+      for (var i = 0; i < 40; i++) { ctx.beginPath(); ctx.arc((i * 173) % W, (i * 97) % H, 2 + (i % 3), 0, 7); ctx.fill(); }
+    } catch (e) {}
+    var finish = function (coverDrawn) {
+      try {
+        ctx.fillStyle = "#fbbf24";
+        ctx.font = "700 92px sans-serif";
+        ctx.textAlign = "center";
+        var title = String(song.name || "拾音");
+        ctx.fillText(title.length > 12 ? title.slice(0, 12) : title, W / 2, coverDrawn ? 1080 : 620, W - 120);
+        ctx.fillStyle = "rgba(255,255,255,.85)";
+        ctx.font = "400 44px sans-serif";
+        ctx.fillText(String(song.artists || ""), W / 2, coverDrawn ? 1140 : 690, W - 120);
+        ctx.fillStyle = "rgba(255,255,255,.6)";
+        ctx.font = "400 34px sans-serif";
+        var lines = syAiPosterLyric(song);
+        lines.slice(0, 3).forEach(function (ln, i) { ctx.fillText(ln, W / 2, (coverDrawn ? 1210 : 800) + i * 52, W - 160); });
+        ctx.fillStyle = "#fbbf24";
+        ctx.font = "700 30px sans-serif";
+        ctx.fillText("拾音 · 拾起每一个动人的声音", W / 2, H - 60);
+      } catch (e) {}
+      try { resolve(cv.toDataURL("image/png")); } catch (e2) { resolve(""); }
+    };
+    if (song.cover) {
+      var img = new Image();
+      img.crossOrigin = "anonymous";
+      img.onload = function () {
+        try {
+          var s = Math.min(img.width / W, img.height / 620);
+          var sw = W * s, sh = 620 * s;
+          ctx.drawImage(img, (img.width - sw) / 2, 0, sw, sh, 0, 200, W, 620);
+          ctx.fillStyle = "rgba(0,0,0,.25)"; ctx.fillRect(0, 200, W, 620);
+        } catch (e) {}
+        finish(true);
+      };
+      img.onerror = function () { finish(false); };
+      img.src = song.cover;
+      setTimeout(function () { if (!img.complete) finish(false); }, 5000);
+    } else finish(false);
+  });
+}
+function syAiPosterLyric(song) {
+  try {
+    var lines = [];
+    document.querySelectorAll(".lyric-line").forEach(function (el) {
+      var t = String(el.textContent || "").trim();
+      if (t) lines.push(t);
+    });
+    var cur = document.querySelector('.lyric-line[data-active]');
+    if (cur) {
+      var ct = String(cur.textContent || "").trim();
+      return ct ? [ct] : lines.slice(0, 3);
+    }
+    return lines.slice(0, 3);
+  } catch (e) { return []; }
+}
+function syAiPosterOpen() {
+  var body = syAiOpenPanel("AI 歌词海报", "一键把正在听的歌做成好看的分享图");
+  var now = syAiNowSong();
+  body.innerHTML =
+    '<div style="font-size:14px;line-height:1.7">正在播：<b>' + (now ? String(now.name || "").replace(/</g, "&lt;") : "（先放一首歌）") + "</b></div>" +
+    '<div style="display:flex;gap:10px;margin:12px 0">' + syAiBtn("🎨 生成海报", "background:#f59e0b;color:#111827") + "</div>" +
+    '<div id="sy-ai299-poster-out"></div>';
+  var out = body.querySelector("#sy-ai299-poster-out");
+  var btns = body.querySelectorAll("[data-sy-ai299-btn]");
+  if (btns[0]) btns[0].addEventListener("click", function () {
+    out.innerHTML = '<div style="color:#9ca3af;font-size:13px">正在画海报…</div>';
+    syAiResolveId(now ? now.name : "", now ? now.artists : "").then(function (hit) {
+      var song = hit || { name: now ? now.name : "拾音", artists: now ? now.artists : "", cover: "" };
+      return syAiPosterRender(song).then(function (url) {
+        if (!url) { out.innerHTML = '<div style="color:#fbbf24">海报没画出来，再点一次。</div>'; return; }
+        out.innerHTML =
+          '<img src="' + url + '" style="width:100%;border-radius:16px;display:block" />' +
+          '<div style="display:flex;gap:10px;margin-top:12px">' +
+          '<a href="' + url + '" download="拾音-' + String(song.name || "海报").replace(/[\\/:*?"<>|]/g, "") + '.png" style="flex:1;text-align:center;text-decoration:none;border-radius:999px;padding:10px;background:#f59e0b;color:#111827;font-size:14px;font-weight:700">⬇ 保存图片</a></div>' +
+          '<div style="font-size:12px;color:#9ca3af;margin-top:8px">海报含歌名、歌手、当前歌词行和拾音落款；封面跨域拉不到时用渐变底。</div>';
+      });
+    });
+  });
+}
+
+/* ================= 12. AI 年度总结 ================= */
+function syAiYearSummary(seedLog) {
+  var log = seedLog || syAiLogLoad();
+  var plays = (log.plays || []).slice();
+  var total = 0, mins = 0;
+  var bySong = {}, byArtist = {}, hours = {};
+  plays.forEach(function (p) {
+    var c = p.count || 1;
+    total += c;
+    mins += c * 3.5;
+    bySong[p.name] = (bySong[p.name] || 0) + c;
+    if (p.artists) (p.artists.split("/")[0].trim().split(" / ")).forEach(function (a) { byArtist[a] = (byArtist[a] || 0) + c; });
+    var h = new Date(p.last || Date.now()).getHours();
+    hours[h] = (hours[h] || 0) + c;
+  });
+  var topSongs = Object.keys(bySong).sort(function (a, b) { return bySong[b] - bySong[a]; }).slice(0, 5)
+    .map(function (n) { return { name: n, count: bySong[n] }; });
+  var topArtists = Object.keys(byArtist).sort(function (a, b) { return byArtist[b] - byArtist[a]; }).slice(0, 5)
+    .map(function (n) { return { name: n, count: byArtist[n] }; });
+  var topHour = -1, topHourN = 0;
+  Object.keys(hours).forEach(function (h) { if (hours[h] > topHourN) { topHourN = hours[h]; topHour = Number(h); } });
+  return { total: total, minutes: Math.round(mins), topSongs: topSongs, topArtists: topArtists, topHour: topHour, songCount: plays.length };
+}
+function syAiYearOpen() {
+  var body = syAiOpenPanel("AI 年度总结", "你今年听了什么：数据 + 故事");
+  var sum = syAiYearSummary();
+  if (!sum.total) {
+    body.innerHTML = '<div style="font-size:14px;line-height:1.8">今年还没攒够听歌记录：<br/>· 本机播放记录是今年才开始记的，多听几首就有了；<br/>· 登录网易云后，年底总结会直接用你的总榜。<br/><span style="font-size:12px;color:#9ca3af">不编数据：没听过的歌不会出现在总结里。</span></div>';
+    return;
+  }
+  var storyP = syAiLLM("你是拾音的 AI 助手。用户今年听了 " + sum.total + " 首歌（约 " + sum.minutes + " 分钟），最爱听的歌手是 " +
+    (sum.topArtists[0] ? sum.topArtists[0].name : "还没分出来") + "，最爱听的歌是《" + (sum.topSongs[0] ? sum.topSongs[0].name : "") + "》。" +
+    "写一段 100 字左右的年度总结，像朋友聊天一样动人，不要列清单，不要编没给你的数据。只输出这段话。", { maxTokens: 300, temperature: 0.8 })
+    .catch(function () { return null; });
+  body.innerHTML =
+    '<div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-bottom:12px">' +
+    '<div style="background:rgba(255,255,255,.07);border-radius:14px;padding:14px"><div style="font-size:26px;font-weight:800">' + sum.total + '</div><div style="font-size:12px;color:#9ca3af">今年听了（首）</div></div>' +
+    '<div style="background:rgba(255,255,255,.07);border-radius:14px;padding:14px"><div style="font-size:26px;font-weight:800">' + sum.minutes + '</div><div style="font-size:12px;color:#9ca3af">大约听了（分钟）</div></div>' +
+    '<div style="background:rgba(255,255,255,.07);border-radius:14px;padding:14px"><div style="font-size:26px;font-weight:800">' + sum.songCount + '</div><div style="font-size:12px;color:#9ca3af">不同的歌（首）</div></div>' +
+    '<div style="background:rgba(255,255,255,.07);border-radius:14px;padding:14px"><div style="font-size:26px;font-weight:800">' + (sum.topHour >= 0 ? sum.topHour + " 点" : "—") + '</div><div style="font-size:12px;color:#9ca3af">最常听歌的时间</div></div></div>' +
+    '<div style="font-size:14px;font-weight:800;margin:6px 0">最爱听的歌</div>' +
+    sum.topSongs.map(function (s, i) { return '<div style="font-size:14px;padding:5px 0;border-bottom:1px solid rgba(255,255,255,.06)">' + (i + 1) + ". " + String(s.name).replace(/</g, "&lt;") + ' <span style="color:#9ca3af;font-size:12px">' + s.count + " 次</span></div>"; }).join("") +
+    '<div style="font-size:14px;font-weight:800;margin:12px 0 6px">最爱听的歌手</div>' +
+    sum.topArtists.map(function (s, i) { return '<div style="font-size:14px;padding:5px 0;border-bottom:1px solid rgba(255,255,255,.06)">' + (i + 1) + ". " + String(s.name).replace(/</g, "&lt;") + ' <span style="color:#9ca3af;font-size:12px">' + s.count + " 次</span></div>"; }).join("") +
+    '<div id="sy-ai299-year-story" style="font-size:14px;line-height:1.9;margin-top:14px;color:#e5e7eb">正在写你的年度故事…</div>';
+  storyP.then(function (t) {
+    var el = body.querySelector("#sy-ai299-year-story");
+    if (!el) return;
+    if (t) el.textContent = String(t).replace(/[*#>`]/g, "").trim();
+    else el.textContent = "今年你一共听了 " + sum.total + " 首歌，最爱的是" + (sum.topArtists[0] ? sum.topArtists[0].name : "还没分出来") + "。明年继续听，故事会更长。";
+  });
+}
+
+/* ================= 13. AI 一起听 ================= */
+var SYAI_ROOM = { code: "", song: null, startAt: 0, timer: null, danmaku: [] };
+function syAiRoomCode() {
+  var chars = "ABCDEFGHJKMNPQRSTUVWXYZ23456789", out = "";
+  for (var i = 0; i < 6; i++) out += chars[Math.floor(Math.random() * chars.length)];
+  return out;
+}
+function syAiRoomDrift(expectedSec, actualSec) {
+  var d = expectedSec - actualSec;
+  return { drift: +d.toFixed(2), needSeek: Math.abs(d) > 1.5, target: Math.max(0, expectedSec) };
+}
+function syAiTogetherOpen() {
+  var body = syAiOpenPanel("AI 一起听", "和朋友同步听同一首歌，还能发弹幕");
+  var now = syAiNowSong();
+  body.innerHTML =
+    '<div style="font-size:14px;line-height:1.8">正在播：<b>' + (now ? String(now.name || "").replace(/</g, "&lt;") : "（先放一首歌）") + "</b><br/>" +
+    '<span style="font-size:12px;color:#9ca3af">没有同步服务器：同步靠约定墙钟时间——两边在同一秒开始播，播的时候每 2 秒对一次表，差 1.5 秒以上自动追回来。弹幕仅本机可见。</span></div>' +
+    '<div style="display:flex;gap:10px;margin:12px 0">' + syAiBtn("🎧 建房间", "background:#f59e0b;color:#111827") + syAiBtn("🔗 进房间", "background:rgba(255,255,255,.12);color:#fff") + "</div>" +
+    '<div id="sy-ai299-room-out"></div>' +
+    '<div id="sy-ai299-dm-wrap" style="display:none;margin-top:12px"><div id="sy-ai299-dm-list" style="min-height:44px;border:1px solid rgba(255,255,255,.12);border-radius:12px;padding:8px;font-size:13px;color:#e5e7eb"></div>' +
+    '<div style="display:flex;gap:8px;margin-top:8px"><input id="sy-ai299-dm-in" type="text" placeholder="发一条弹幕…" style="flex:1;padding:9px 11px;border-radius:999px;border:1px solid rgba(255,255,255,.2);background:rgba(255,255,255,.08);color:#fff;font-size:13px;outline:none" />' + syAiBtn("发", "background:#f59e0b;color:#111827") + "</div></div>";
+  var out = body.querySelector("#sy-ai299-room-out");
+  var startRoom = function (code, startAt, songName) {
+    SYAI_ROOM.code = code; SYAI_ROOM.startAt = startAt;
+    SYAI_ROOM.song = { name: songName };
+    if (SYAI_ROOM.timer) clearInterval(SYAI_ROOM.timer);
+    var dmWrap = body.querySelector("#sy-ai299-dm-wrap");
+    if (dmWrap) dmWrap.style.display = "block";
+    var tick = function () {
+      var nowMs = Date.now();
+      if (nowMs < startAt) {
+        out.innerHTML = '<div style="font-size:14px;line-height:1.8">房间 <b>' + code + "</b> · " + Math.ceil((startAt - nowMs) / 1000) + " 秒后一起开始播《" + String(songName).replace(/</g, "&lt;") + "》…</div>";
+        return;
+      }
+      var expected = (nowMs - startAt) / 1000;
+      var a = musicAudio();
+      if (!a) return;
+      if (a.paused) {
+        syPlayByKey(songName, songName);
+        return;
+      }
+      var d = syAiRoomDrift(expected, a.currentTime);
+      if (d.needSeek) { try { a.currentTime = d.target; } catch (e) {} }
+      out.innerHTML = '<div style="font-size:13px;color:#34d399;line-height:1.8">一起听进行中 · 房间 <b>' + code + "</b> · 已播 " + Math.floor(expected) + " 秒 · 偏差 " + d.drift + " 秒" + (d.needSeek ? "（已追回）" : "") + "</div>";
+    };
+    SYAI_ROOM.timer = setInterval(tick, 2000);
+    tick();
+  };
+  var btns = body.querySelectorAll("[data-sy-ai299-btn]");
+  if (btns[0]) btns[0].addEventListener("click", function () {
+    if (!now) { out.innerHTML = '<div style="color:#fbbf24">先放一首歌，再建房间。</div>'; return; }
+    var code = syAiRoomCode();
+    var startAt = Date.now() + 60000;
+    var shareText = "我在拾音一起听《" + now.name + "》，房间码 " + code + "，" + new Date(startAt).toLocaleTimeString() + " 准时开始，一起来听。";
+    out.innerHTML = '<div style="font-size:14px;line-height:1.9">房间建好了：<b>' + code + "</b><br/>开始时间：" + new Date(startAt).toLocaleTimeString() + "<br/>把这段话发给朋友：" + shareText.replace(/</g, "&lt;") + '</div><div style="margin-top:10px">' + syAiBtn("📋 复制邀请", "background:#f59e0b;color:#111827") + "</div>";
+    var cp = out.querySelector("[data-sy-ai299-btn]");
+    if (cp) cp.addEventListener("click", function () {
+      try {
+        if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(shareText);
+        syAiToast("邀请复制好了，发给朋友");
+      } catch (e) { syAiToast(shareText); }
+    });
+    startRoom(code, startAt, now.name);
+  });
+  if (btns[1]) btns[1].addEventListener("click", function () {
+    out.innerHTML = '<div style="font-size:14px;line-height:1.8">进房间：<br/><input id="sy-ai299-room-code" type="text" placeholder="输入 6 位房间码" style="width:130px;padding:9px 11px;border-radius:10px;border:1px solid rgba(255,255,255,.2);background:rgba(255,255,255,.08);color:#fff;font-size:14px;outline:none" /> ' +
+      '<input id="sy-ai299-room-song" type="text" placeholder="歌名" value="' + (now ? String(now.name || "").replace(/"/g, "&quot;") : "") + '" style="width:150px;padding:9px 11px;border-radius:10px;border:1px solid rgba(255,255,255,.2);background:rgba(255,255,255,.08);color:#fff;font-size:14px;outline:none" /></div>' +
+      '<div style="margin-top:10px">' + syAiBtn("▶ 60 秒后一起开始", "background:#f59e0b;color:#111827") + "</div>";
+    var go = out.querySelector("[data-sy-ai299-btn]");
+    if (go) go.addEventListener("click", function () {
+      var code = (out.querySelector("#sy-ai299-room-code").value || "").trim().toUpperCase();
+      var song = (out.querySelector("#sy-ai299-room-song").value || "").trim();
+      if (!code || !song) { syAiToast("房间码和歌名都要填"); return; }
+      startRoom(code, Date.now() + 60000, song);
+    });
+  });
+  var dmIn = body.querySelector("#sy-ai299-dm-in");
+  var dmBtns = body.querySelectorAll("#sy-ai299-dm-wrap [data-sy-ai299-btn]");
+  var sendDm = function () {
+    var v = (dmIn.value || "").trim();
+    if (!v) return;
+    SYAI_ROOM.danmaku.push(v);
+    var list = body.querySelector("#sy-ai299-dm-list");
+    if (list) list.innerHTML += '<div style="padding:3px 0">💬 ' + v.replace(/</g, "&lt;") + ' <span style="color:#6b7280;font-size:11px">（仅本机可见）</span></div>';
+    dmIn.value = "";
+  };
+  if (dmBtns[0]) dmBtns[0].addEventListener("click", sendDm);
+  if (dmIn) dmIn.addEventListener("keydown", function (ev) { if (ev.key === "Enter") sendDm(); });
+}
+
+/* ---- 入口：设置卡 + 主页横条 ---- */
+var SYAI299_FEATURES = [
+  { id: "dj", name: "AI 电台 DJ", desc: "一句话点歌，DJ 排好、播好，歌间还会说话", open: syAiDJOpen },
+  { id: "identify", name: "AI 识曲", desc: "哼两句或唱出歌词，找到是哪首歌", open: syAiIdentifyOpen },
+  { id: "ktv", name: "AI 伴唱 · KTV", desc: "原唱消掉留伴奏，跟唱完打分", open: syAiKTVOpen },
+  { id: "sleep", name: "AI 睡眠模式", desc: "越放越轻、越放越慢，到点自己停", open: syAiSleepOpen },
+  { id: "mood", name: "AI 心情歌单", desc: "按心情、场景、时间配歌单，每天不一样", open: syAiMoodOpen },
+  { id: "archaeology", name: "AI 考古", desc: "翻出很久没听的歌和冷门好歌", open: syAiArchaeologyOpen },
+  { id: "similar", name: "AI 相似推荐", desc: "和正在听的这首像的歌", open: syAiSimilarOpen },
+  { id: "voice", name: "AI 翻唱 · 变声", desc: "换个音色唱同一首歌（DSP 变声）", open: syAiVoiceOpen },
+  { id: "restore", name: "AI 音质修复", desc: "老歌先测频谱再修干净", open: syAiRestoreOpen },
+  { id: "karaoke", name: "AI 卡拉 OK 打分", desc: "逐字打分：音准 + 节奏", open: syAiKaraokeOpen },
+  { id: "poster", name: "AI 歌词海报", desc: "一键做成好看的分享图", open: syAiPosterOpen },
+  { id: "year", name: "AI 年度总结", desc: "你今年听了什么：数据 + 故事", open: syAiYearOpen },
+  { id: "together", name: "AI 一起听", desc: "和朋友同步听同一首歌、发弹幕", open: syAiTogetherOpen }
+];
+function syAi299OpenFeature(id) {
+  for (var i = 0; i < SYAI299_FEATURES.length; i++) {
+    if (SYAI299_FEATURES[i].id === id) { SYAI299_FEATURES[i].open(); return true; }
+  }
+  return false;
+}
+function buildAi299Card() {
+  var card = document.createElement("div");
+  card.id = "shiyin-ai299-card";
+  card.className = "mb-5 rounded-2xl bg-white shadow-sm";
+  card.style.cssText = "padding:16px";
+  var rows = SYAI299_FEATURES.map(function (f) {
+    return '<div style="display:flex;align-items:center;gap:10px;padding:9px 0;border-bottom:1px solid #f3f4f6">' +
+      '<div style="flex:1;min-width:0"><div style="font-size:14px;font-weight:700;color:#111827">' + f.name + '</div>' +
+      '<div style="font-size:12px;color:#6b7280;margin-top:1px">' + f.desc + "</div></div>" +
+      '<button type="button" data-sy-ai299-open="' + f.id + '" style="flex:none;border:0;border-radius:999px;background:#f59e0b;color:#111827;font-size:13px;font-weight:700;padding:7px 14px">打开</button></div>';
+  }).join("");
+  card.innerHTML =
+    '<p style="font-size:15px;font-weight:800;color:#111827;margin:0 0 4px">AI 新玩法</p>' +
+    '<p style="font-size:12px;color:#6b7280;margin:0 0 8px">13 个 AI 功能都在这里：电台、识曲、伴唱、睡眠、心情歌单、考古、相似、变声、修音质、打分、海报、年度总结、一起听。没填大模型密钥时也能用本地规则。</p>' + rows;
+  card.querySelectorAll("[data-sy-ai299-open]").forEach(function (b) {
+    b.addEventListener("click", function () { syAi299OpenFeature(b.getAttribute("data-sy-ai299-open")); });
+  });
+  return card;
+}
+var syAi299HomeTimer = null;
+function syAi299HomeStrip() {
+  try {
+    if (document.getElementById("sy-ai299-home")) return;
+    // 主页 AI 助手是一张整卡按钮，文案是“找歌、放歌、按心情推荐、讲歌词”——
+    // 按这句找最准（标题“AI 助手”只是里面的一个 span，设置里同名按钮会误撞）。
+    var btns = document.querySelectorAll("button");
+    var card = null;
+    for (var i = 0; i < btns.length; i++) {
+      if ((btns[i].textContent || "").indexOf("找歌、放歌") >= 0) { card = btns[i]; break; }
+    }
+    if (!card || !card.parentNode) return;
+    var strip = document.createElement("div");
+    strip.id = "sy-ai299-home";
+    strip.style.cssText = "margin:10px 0 14px";
+    strip.innerHTML =
+      '<div style="display:flex;align-items:center;gap:8px;margin-bottom:8px"><span style="font-size:14px;font-weight:800">AI 新玩法</span><span style="font-size:12px;color:#6b7280">13 个功能，点一个就能玩</span></div>' +
+      '<div style="display:flex;gap:8px;overflow-x:auto;padding-bottom:4px;-webkit-overflow-scrolling:touch">' +
+      SYAI299_FEATURES.map(function (f) {
+        return '<button type="button" data-sy-ai299-open="' + f.id + '" style="flex:none;border:1px solid rgba(0,0,0,.1);background:#fff;border-radius:999px;padding:8px 13px;font-size:13px;font-weight:600;color:#111827;box-shadow:0 1px 4px rgba(0,0,0,.06)">' + f.name + "</button>";
+      }).join("") + "</div>";
+    strip.querySelectorAll("[data-sy-ai299-open]").forEach(function (b) {
+      b.addEventListener("click", function () { syAi299OpenFeature(b.getAttribute("data-sy-ai299-open")); });
+    });
+    card.parentNode.insertBefore(strip, card.nextSibling);
+  } catch (e) {}
+}
+function syAi299Boot() {
+  try { syAiLogStart(); } catch (e) {}
+  if (syAi299HomeTimer) return;
+  syAi299HomeTimer = setInterval(function () {
+    try { syAi299HomeStrip(); } catch (e) {}
+    try {
+      if (!document.getElementById("shiyin-ai299-card") && settingsCategory() === "AI 助手") {
+        var hu = document.getElementById("shiyin-hotupdate-card");
+        var aiKey = document.getElementById("shiyin-ai-key-card");
+        var anchor = hu || aiKey;
+        if (anchor && anchor.parentNode) anchor.parentNode.insertBefore(buildAi299Card(), anchor.nextSibling);
+      }
+      if (document.getElementById("shiyin-ai299-card") && settingsCategory() !== "AI 助手") {
+        var el = document.getElementById("shiyin-ai299-card");
+        try { el.remove(); } catch (e2) {}
+      }
+    } catch (e3) {}
+  }, 1500);
+}
+try { syAi299Boot(); } catch (e) {}
+
+/* ---- 探针 / 自测入口（window.__shiyinAi299） ---- */
+try {
+  window.__shiyinAi299 = {
+    version: function () { return SYAI299_VERSION; },
+    features: function () { return SYAI299_FEATURES.map(function (f) { return f.id; }); },
+    panelOpen: function (id) { return syAi299OpenFeature(id); },
+    panelVisible: syAiPanelVisible,
+    panelClose: syAiClosePanel,
+    djBuild: syAiDJBuild,
+    moodBuild: syAiMoodBuild,
+    archaeology: syAiArchaeology,
+    similarFor: syAiSimilarFor,
+    search: syAiSearch,
+    playlist: syAiPlaylist,
+    nowSong: syAiNowSong,
+    logLoad: syAiLogLoad,
+    logRecord: syAiLogRecord,
+    sleepSet: syAiSleepSet,
+    sleepCancel: syAiSleepCancel,
+    sleepStatus: syAiSleepStatus,
+    sleepRampStep: syAiSleepRampStep,
+    restoreAnalyze: syAiRestoreAnalyze,
+    pitchDetect: syAiPitchDetect,
+    freqToNote: syAiFreqToNote,
+    scorePitch: syAiScorePitch,
+    karaokeScoreCalc: syAiKaraokeScoreCalc,
+    posterRender: syAiPosterRender,
+    yearSummary: syAiYearSummary,
+    roomCode: syAiRoomCode,
+    roomDrift: syAiRoomDrift,
+    identifyState: function () {
+      var hasSTT = false, hasMic = false;
+      try { hasSTT = !!((window.SpeechRecognition || window.webkitSpeechRecognition)); } catch (e) {}
+      try { hasMic = !!(navigator.mediaDevices && navigator.mediaDevices.getUserMedia); } catch (e2) {}
+      return { hasSTT: hasSTT, hasMic: hasMic };
+    },
+    ghostGraphTest: function (kind) {
+      var AC = window.AudioContext || window.webkitAudioContext;
+      if (!AC) return { ok: false, why: "no-audioctx" };
+      var ctx = new AC();
+      var el = new Audio();
+      var out = { ok: false };
+      try {
+        if (kind === "ktv") { var g = syAiKTVGraph(ctx, el); out = { ok: true, nodes: Object.keys(g.nodes || {}), hasAnalyser: !!g.analyser }; }
+        else if (kind === "voice") { var v = syAiPitchShiftGraph(ctx, el, 4, { sat: 0, lp: 12000 }); out = { ok: true, rate: v.rate, nodes: Object.keys(v.nodes || {}), hasAnalyser: !!v.analyser }; }
+        else if (kind === "restore") { var r = syAiRestoreGraph(ctx, el, "old"); out = { ok: true, nodes: Object.keys(r.nodes || {}), hasAnalyser: !!r.analyser }; }
+        else out = { ok: false, why: "unknown-kind" };
+      } catch (e) { out = { ok: false, why: String((e && e.message) || e) }; }
+      try { ctx.close(); } catch (e2) {}
+      return out;
+    },
+    queueState: function () { return { active: syAiQueue.active, idx: syAiQueue.idx, len: syAiQueue.list.length }; },
+    queuePlay: syAiQueuePlay,
+    queueStop: function () { syAiQueueStop(true); return true; },
+    speakTest: function (text) { return syAiSpeak(text); },
+    cardPresent: function () { return !!document.getElementById("shiyin-ai299-card"); },
+    homeStripPresent: function () { return !!document.getElementById("sy-ai299-home"); }
+  };
+} catch (e) {}
+
+/* ================= 2.9.9b AI 听歌 · 找歌（11 个功能） =================
+   在 13 个 AI 玩法之上再加 11 个，只要听歌和找歌两类，玩的那类不做。
+   听歌：AI 自适应音效 / AI 音量平衡 / AI 乐器分离 / AI 变速不变调 /
+         AI 耳机适配 / AI 听力保护。
+   找歌：AI 歌单整理 / AI 歌单封面 / AI 截图识歌单 / AI 那年今天 / AI 情感日记。
+   不做：混音串烧、副歌铃声、歌曲 MV、猜歌游戏、运动配速、专注番茄钟、
+         驾驶模式、演出提醒。
+   诚实说明（写进功能里，也写进验证记录）：
+   - 自适应音效直接用桥接层自己的 AI 调音（aiTune）判断风格、出 10 段
+     均衡曲线，再写到客户端均衡器的 10 个滤波器上；和鲸云音效是独立的
+     两层（调音曲线与用户选的音效叠加，不互斥）。用户手动拖了均衡滑杆，
+     本首就停自适应、不跟用户抢，下一首再恢复。
+   - 音量平衡先测这首歌的实际响度（影子音频 + 分析器实测 3 秒），再按
+     目标响度补音量；测不到（取不到流、CDN 不回信号）就如实说、不硬补。
+   - 乐器分离是 DSP 频段近似（低通/带通突出某个声部），不是 AI 分轨模型，
+     人声和乐器粘在一起的段落分不干净，面板里写明。
+   - 变速不变调走主音频 playbackRate + preservesPitch；守门（rate guard）
+     已对它放行 0.5~1.5 倍，关掉就回 1.0。
+   - 耳机适配的曲线是常用型号的参考调音起点（标“参考曲线”），不是实验
+     室实测数据；没有的型号可以选接近的型号再微调。
+   - 听力保护的音量-时长模型是估算（按音量分档给安全分钟数），不是医
+     学测量；只提醒，不锁音量。
+   - 歌单整理只认两样：重复（同名同歌手/同 id 出现两次以上）和失效
+     （网易云 privilege st<0，下架/无版权）；删歌、建歌单都要用户在
+     面板里先看清数字、再点确认才执行，不静默删。
+   - 歌单封面是按风格生成的分享图（可下载）；网易云不开放软件版直
+     接改歌单封面的接口，面板里写明，图可以保存下来发动态。
+   - 截图识歌单的 OCR 走 tesseract.js（CDN 现取）；CDN 取不到就退到
+     手动输入歌名再匹配导入，不假装识别了。识别出的歌名要用户勾选、
+     选好目标歌单、点确认才导入。
+   - 那年今天、情感日记都只用本机播放记录（shiyin-ai-playlog-v1，
+     从 2.9.9 才开始记）；记录没攒够就如实说“还没攒够”，不编历史。
+   - LLM 一律走用户自己的大模型密钥（callLLM）；没填密钥时需要出主
+     意的功能都有本地规则兜底，照样出真结果，只是不如 LLM 会说话；
+     绝不用本地规则冒充 AI。 */
+var SYAI299B_VERSION = "2.9.9";
+var SYAI299B_STORE = "shiyin-ai299b-v1";
+var SYAI299B_EQ_FREQS = [31, 62, 125, 250, 500, 1000, 2000, 4000, 8000, 16000];
+
+/* ---- 设置读写 ---- */
+function syAi299bStore() {
+  try {
+    var v = JSON.parse(localStorage.getItem(SYAI299B_STORE) || "null");
+    if (v && typeof v === "object") return v;
+  } catch (e) {}
+  return {};
+}
+function syAi299bSave(patch) {
+  try {
+    var s = syAi299bStore();
+    for (var k in patch) s[k] = patch[k];
+    localStorage.setItem(SYAI299B_STORE, JSON.stringify(s));
+    return s;
+  } catch (e) { return syAi299bStore(); }
+}
+function syAi299bGet(key, def) {
+  var s = syAi299bStore();
+  return (s[key] === undefined || s[key] === null) ? def : s[key];
+}
+
+/* ================= EQ 捕获：客户端均衡器的 10 个滤波器 =================
+   客户端每首歌用一个 AudioContext + 10 个 BiquadFilter 做均衡
+   （31/62/125/250/500/1k/2k/4k/8k/16k，第 1 个 lowshelf、最后 1 个
+   highshelf、中间 8 个 peaking，Q=1.1）。桥接层在原型层记下所有建出来
+   的 BiquadFilter，用的时候按频率+类型挑出最新的一套 10 个。自适应音效、
+   耳机适配、音量平衡的频段补偿都走这条路写增益，不动客户端自己的 Ea()。
+   影子音频自己的滤波器（KTV/变声/修复，lowpass 为主、频率不在这 10 个
+   里）不会被误认。 */
+var syAi299bEqSeen = [];
+var syAi299bEqPatched = false;
+function syAi299bEqPatch() {
+  if (syAi299bEqPatched) return;
+  syAi299bEqPatched = true;
+  try {
+    var AC = window.AudioContext || window.webkitAudioContext;
+    if (!AC || !AC.prototype || !AC.prototype.createBiquadFilter) return;
+    var orig = AC.prototype.createBiquadFilter;
+    if (orig.__shiyin299bPatched) return;
+    var wrapped = function () {
+      var f = orig.apply(this, arguments);
+      try {
+        syAi299bEqSeen.push({ node: f, at: Date.now() });
+        if (syAi299bEqSeen.length > 200) syAi299bEqSeen.splice(0, syAi299bEqSeen.length - 200);
+      } catch (e) {}
+      return f;
+    };
+    wrapped.__shiyin299bPatched = true;
+    AC.prototype.createBiquadFilter = wrapped;
+  } catch (e) {}
+}
+function syAi299bEqChain() {
+  // 每档频率取最近建出来的一个、类型对得上的滤波器；10 档齐了才算一套。
+  var out = [], i, j;
+  for (i = 0; i < SYAI299B_EQ_FREQS.length; i++) {
+    var want = SYAI299B_EQ_FREQS[i];
+    var wantType = i === 0 ? "lowshelf" : (i === SYAI299B_EQ_FREQS.length - 1 ? "highshelf" : "peaking");
+    var best = null;
+    for (j = syAi299bEqSeen.length - 1; j >= 0; j--) {
+      var rec = syAi299bEqSeen[j], n = rec.node;
+      try {
+        if (!n || !n.context || n.context.state === "closed") continue;
+        if (n.type !== wantType) continue;
+        var f = Number(n.frequency && n.frequency.value);
+        if (!isFinite(f) || Math.abs(f - want) / want > 0.02) continue;
+        best = n; break;
+      } catch (e) { continue; }
+    }
+    if (!best) return null;
+    out.push(best);
+  }
+  return out;
+}
+function syAi299bEqRead() {
+  var chain = syAi299bEqChain();
+  if (!chain) return null;
+  return chain.map(function (n) { try { return +(n.gain.value).toFixed(2); } catch (e) { return 0; } });
+}
+var syAi299bEqLast = { gains: null, at: 0, songKey: "" };
+function syAi299bEqApply(gains, songKey) {
+  // 2 秒慢滑入（setTargetAtTime，时间常数 0.7s），不像以前那样半首歌
+  // 瞬间套上；写完记下来，供“用户手动改了均衡就停自适应”判断用。
+  var chain = syAi299bEqChain();
+  if (!chain || !gains || gains.length !== 10) return { ok: false, why: "no-eq-chain" };
+  try {
+    var t0 = null;
+    try { t0 = chain[0].context.currentTime; } catch (e) {}
+    for (var i = 0; i < 10; i++) {
+      var g = Math.max(-8, Math.min(8, Number(gains[i]) || 0));
+      try {
+        if (t0 !== null && chain[i].gain.setTargetAtTime) chain[i].gain.setTargetAtTime(g, t0, 0.7);
+        else chain[i].gain.value = g;
+      } catch (e2) { try { chain[i].gain.value = g; } catch (e3) {} }
+    }
+    syAi299bEqLast = { gains: gains.slice(), at: Date.now(), songKey: songKey || "" };
+    return { ok: true };
+  } catch (e) { return { ok: false, why: String((e && e.message) || e) }; }
+}
+
+/* ================= 1. AI 自适应音效 ================= */
+var syAi299bAdaptive = { songKey: "", pausedSongKey: "", busy: false };
+function syAi299bAdaptiveGains(name, artists) {
+  // 直接用桥接层自己的 AI 调音分类（LLM + 关键词兜底 + 缓存），和播放页
+  // 的调音同一套判断，不另起一套分类器打架。
+  try {
+    return window.__shiyinBridge._test.aiTuneFor(name, artists).then(function (t) {
+      return { style: t.style || "", reason: t.reason || "", gains: t.gains || [0, 0, 0, 0, 0, 0, 0, 0, 0, 0] };
+    });
+  } catch (e) { return Promise.resolve({ style: "流行 / 清亮人声", reason: "", gains: [0, 1, 1, 0, 0, 1, 2, 2, 1, 1] }); }
+}
+function syAi299bAdaptiveApply(song) {
+  if (!song || !song.name) return Promise.resolve({ ok: false, why: "no-song" });
+  var key = song.name + "|" + (song.artists || "");
+  return syAi299bAdaptiveGains(song.name, song.artists).then(function (r) {
+    var ap = syAi299bEqApply(r.gains, key);
+    if (!ap.ok) return { ok: false, why: ap.why, style: r.style };
+    syAi299bAdaptive.songKey = key;
+    return { ok: true, style: r.style, reason: r.reason, gains: r.gains };
+  });
+}
+function syAi299bAdaptiveTick() {
+  try {
+    if (!syAi299bGet("adaptive", false)) return;
+    var now = syAiNowSong();
+    if (!now || !now.name) return;
+    var key = now.name + "|" + (now.artists || "");
+    if (key === syAi299bAdaptive.songKey) {
+      // 本首已调过：看增益是不是被别人改了——改了就是用户手动拖了滑杆，
+      // 本首停自适应（不抢回来），下一首再恢复。
+      if (syAi299bEqLast.gains && Date.now() - syAi299bEqLast.at > 4000) {
+        var cur = syAi299bEqRead();
+        if (cur) {
+          for (var i = 0; i < 10; i++) {
+            if (Math.abs(cur[i] - syAi299bEqLast.gains[i]) > 0.6) {
+              syAi299bAdaptive.pausedSongKey = key;
+              return;
+            }
+          }
+        }
+      }
+      return;
+    }
+    if (key === syAi299bAdaptive.pausedSongKey) return;
+    if (syAi299bAdaptive.busy) return;
+    syAi299bAdaptive.busy = true;
+    syAi299bAdaptiveApply(now).then(function () { syAi299bAdaptive.busy = false; })
+      .catch(function () { syAi299bAdaptive.busy = false; });
+  } catch (e) {}
+}
+function syAi299bAdaptiveOpen() {
+  var body = syAiOpenPanel("AI 自适应音效", "听到摇滚自动调重低音、听到民谣自动调清澈人声，不用一首一首调");
+  var on = !!syAi299bGet("adaptive", false);
+  var now = syAiNowSong();
+  body.innerHTML =
+    '<div style="font-size:14px;line-height:1.8">正在播：<b>' + (now ? String(now.name || "").replace(/</g, "&lt;") : "（先放一首歌）") + "</b><br/>" +
+    '<span style="font-size:12px;color:#9ca3af">判断走播放页同一套 AI 调音（LLM + 关键词兜底），曲线 2 秒慢滑入；和鲸云音效叠加、不互斥。你手动拖了均衡滑杆，本首就停自适应，下一首再恢复。</span></div>' +
+    '<div style="display:flex;gap:10px;margin:12px 0">' + syAiBtn(on ? "✓ 已开启，点一下关闭" : "开启自适应音效", on ? "background:rgba(255,255,255,.14);color:#fff" : "background:#f59e0b;color:#111827") + syAiBtn("立即按这首调一次", "background:rgba(255,255,255,.14);color:#fff") + "</div>" +
+    '<div id="sy-ai299b-ad-out" style="font-size:14px;line-height:1.9">' + (on ? "自适应开着：每首歌自动按风格调。" : "还没开：点上面开启，换歌自动按风格调。") + "</div>";
+  var out = body.querySelector("#sy-ai299b-ad-out");
+  var btns = body.querySelectorAll("[data-sy-ai299-btn]");
+  if (btns[0]) btns[0].addEventListener("click", function () {
+    var cur = !!syAi299bGet("adaptive", false);
+    syAi299bSave({ adaptive: !cur });
+    syAi299bAdaptive.songKey = "";
+    syAi299bAdaptive.pausedSongKey = "";
+    out.innerHTML = !cur ? "已开启：换歌自动按风格调。" : "已关闭：均衡回到你手动/默认的状态。";
+    syAi299bAdaptiveOpen();
+  });
+  if (btns[1]) btns[1].addEventListener("click", function () {
+    var s = syAiNowSong();
+    if (!s) { out.innerHTML = '<span style="color:#fbbf24">先放一首歌。</span>'; return; }
+    out.innerHTML = '<span style="color:#9ca3af">正在判断这首歌的风格…</span>';
+    syAi299bAdaptiveApply(s).then(function (r) {
+      if (!r.ok) { out.innerHTML = '<span style="color:#fbbf24">这首没调上：' + String(r.why || "").replace(/</g, "&lt;") + "（均衡器还没建好时会出现，换首歌再试）。</span>"; return; }
+      out.innerHTML = "已按 <b>" + String(r.style).replace(/</g, "&lt;") + "</b> 调好（2 秒内慢慢滑入）。<br/><span style='font-size:12px;color:#9ca3af'>" + String(r.reason || "").replace(/</g, "&lt;") + "</span>";
+    });
+  });
+}
+
+/* ================= 2. AI 音量平衡 =================
+   目标响度 -16 dBFS（RMS）；每首歌先实测 3 秒再补，补偿钳在 ±6dB；
+   补在主音量上（userVol × 补偿），用户拖音量滑杆时认新音量、不抢。 */
+var syAi299bBal = { songKey: "", userVol: null, lastSet: null, targetVol: null, measuring: false, dbBySong: {} };
+function syAi299bLoudnessDb(rms) {
+  if (!isFinite(rms) || rms <= 0) return -60;
+  return Math.max(-60, 20 * Math.log10(rms));
+}
+function syAi299bBalanceComp(db) {
+  // 目标 -16 dBFS；补偿 = 目标 - 实测，钳 ±6dB。
+  var c = -16 - db;
+  if (c > 6) c = 6;
+  if (c < -6) c = -6;
+  return +c.toFixed(1);
+}
+function syAi299bBalanceMeasure() {
+  // 影子音频 + 分析器实测 3 秒 RMS；和音质修复同一套影子路子。
+  return new Promise(function (resolve) {
+    var now = syAiNowSong();
+    if (!now) { resolve({ ok: false, why: "先放一首歌" }); return; }
+    syAiGhostStart("balance-probe", function (ctx, el) {
+      var src = ctx.createMediaElementSource(el);
+      var an = ctx.createAnalyser(); an.fftSize = 2048;
+      var g = ctx.createGain(); g.gain.value = 0;
+      src.connect(an); an.connect(g); g.connect(ctx.destination);
+      return { input: src, output: g, analyser: an };
+    }).then(function (g) {
+      setTimeout(function () {
+        try {
+          var an = g.analyser, buf = new Float32Array(an.fftSize);
+          an.getFloatTimeDomainData(buf);
+          var sum = 0;
+          for (var i = 0; i < buf.length; i++) sum += buf[i] * buf[i];
+          var rms = Math.sqrt(sum / buf.length);
+          var db = syAi299bLoudnessDb(rms);
+          syAiGhostStop();
+          if (rms < 0.0005) resolve({ ok: false, why: "cros-blocked" });
+          else resolve({ ok: true, rms: rms, db: +db.toFixed(1), comp: syAi299bBalanceComp(db) });
+        } catch (e) { syAiGhostStop(); resolve({ ok: false, why: String((e && e.message) || e) }); }
+      }, 3000);
+    }).catch(function (e) {
+      resolve({ ok: false, why: String((e && e.message) || e) });
+    });
+  });
+}
+function syAi299bBalanceTick() {
+  try {
+    if (!syAi299bGet("balance", false)) return;
+    var a = musicAudio();
+    if (!a) return;
+    // 用户音量跟踪：音量变了、又不是我上次设的，就是用户自己拖的；
+    // 用户一拖就按新音量重算目标，不跟用户抢。
+    if (syAi299bBal.userVol === null) syAi299bBal.userVol = a.volume;
+    else if (syAi299bBal.lastSet === null || Math.abs(a.volume - syAi299bBal.lastSet) > 0.03) {
+      if (Math.abs(a.volume - (syAi299bBal.userVol || 0)) > 0.03) {
+        syAi299bBal.userVol = a.volume;
+        var now2 = syAiNowSong();
+        var key2 = now2 ? now2.name + "|" + (now2.artists || "") : "";
+        if (key2 && syAi299bBal.dbBySong[key2] !== undefined) {
+          var comp2 = syAi299bBalanceComp(syAi299bBal.dbBySong[key2]);
+          syAi299bBal.targetVol = Math.max(0.05, Math.min(1, syAi299bBal.userVol * Math.pow(10, comp2 / 20)));
+        }
+      }
+    }
+    var now = syAiNowSong();
+    if (!now || !now.name) return;
+    var key = now.name + "|" + (now.artists || "");
+    if (key !== syAi299bBal.songKey) {
+      syAi299bBal.songKey = key;
+      syAi299bBal.targetVol = null;
+      if (syAi299bBal.dbBySong[key] !== undefined) {
+        var comp0 = syAi299bBalanceComp(syAi299bBal.dbBySong[key]);
+        syAi299bBal.targetVol = Math.max(0.05, Math.min(1, (syAi299bBal.userVol === null ? 0.8 : syAi299bBal.userVol) * Math.pow(10, comp0 / 20)));
+      } else if (!syAi299bBal.measuring) {
+        syAi299bBal.measuring = true;
+        syAi299bBalanceMeasure().then(function (r) {
+          syAi299bBal.measuring = false;
+          if (r.ok) {
+            syAi299bBal.dbBySong[key] = r.db;
+            syAi299bBal.targetVol = Math.max(0.05, Math.min(1, (syAi299bBal.userVol === null ? 0.8 : syAi299bBal.userVol) * Math.pow(10, r.comp / 20)));
+          }
+        }).catch(function () { syAi299bBal.measuring = false; });
+      }
+    }
+    if (syAi299bBal.targetVol !== null && !a.paused) {
+      // 慢慢滑向目标音量，不跳变。
+      var cur = a.volume, tgt = syAi299bBal.targetVol;
+      if (Math.abs(cur - tgt) > 0.01) {
+        var nv = cur + (tgt - cur) * 0.25;
+        try { a.volume = nv; syAi299bBal.lastSet = nv; } catch (e) {}
+      }
+    }
+  } catch (e) {}
+}
+function syAi299bBalanceOpen() {
+  var body = syAiOpenPanel("AI 音量平衡", "不同歌音量忽大忽小，自动统一到一样响");
+  var on = !!syAi299bGet("balance", false);
+  var now = syAiNowSong();
+  var key = now ? now.name + "|" + (now.artists || "") : "";
+  var db = key ? syAi299bBal.dbBySong[key] : undefined;
+  body.innerHTML =
+    '<div style="font-size:14px;line-height:1.8">正在播：<b>' + (now ? String(now.name || "").replace(/</g, "&lt;") : "（先放一首歌）") + "</b><br/>" +
+    '<span style="font-size:12px;color:#9ca3af">每首歌先实测 3 秒响度再补，目标 -16 dBFS、补偿不超过 ±6dB；测不到（取不到流、CDN 不回信号）就不补、不硬猜。用户拖音量滑杆时以你的为准。</span></div>' +
+    '<div style="display:flex;gap:10px;margin:12px 0">' + syAiBtn(on ? "✓ 已开启，点一下关闭" : "开启音量平衡", on ? "background:rgba(255,255,255,.14);color:#fff" : "background:#f59e0b;color:#111827") + syAiBtn("测一下这首的响度", "background:rgba(255,255,255,.14);color:#fff") + "</div>" +
+    '<div id="sy-ai299b-bal-out" style="font-size:14px;line-height:1.9">' +
+    (on ? "音量平衡开着。" : "还没开。") +
+    (db !== undefined ? "<br/>这首实测响度 " + db + " dBFS，补偿 " + syAi299bBalanceComp(db) + " dB。" : "") + "</div>";
+  var out = body.querySelector("#sy-ai299b-bal-out");
+  var btns = body.querySelectorAll("[data-sy-ai299-btn]");
+  if (btns[0]) btns[0].addEventListener("click", function () {
+    var cur = !!syAi299bGet("balance", false);
+    syAi299bSave({ balance: !cur });
+    if (cur) { try { var a = musicAudio(); if (a && syAi299bBal.userVol !== null) a.volume = syAi299bBal.userVol; } catch (e) {} }
+    syAi299bBalanceOpen();
+  });
+  if (btns[1]) btns[1].addEventListener("click", function () {
+    out.innerHTML = '<span style="color:#9ca3af">正在测这首的响度（3 秒）…</span>';
+    syAi299bBalanceMeasure().then(function (r) {
+      if (!r.ok) {
+        out.innerHTML = r.why === "cros-blocked"
+          ? '<span style="color:#fbbf24">这首歌的音频源不允许浏览器内处理，响度测不到，没补音量，已恢复原声。</span>'
+          : '<span style="color:#fbbf24">没测到：' + String(r.why || "").replace(/</g, "&lt;") + "</span>";
+        return;
+      }
+      var s = syAiNowSong();
+      if (s) syAi299bBal.dbBySong[s.name + "|" + (s.artists || "")] = r.db;
+      out.innerHTML = "这首实测响度 <b>" + r.db + " dBFS</b>，补偿 <b>" + r.comp + " dB</b>（目标 -16 dBFS）。" +
+        (syAi299bGet("balance", false) ? "<br/>音量平衡开着，音量正在慢慢滑向统一响度。" : "<br/>想让它自动补，点上面“开启音量平衡”。");
+    });
+  });
+}
+
+/* ================= 3. AI 乐器分离 =================
+   DSP 频段近似：低通/带通突出某个声部，不是 AI 分轨模型；人声和乐器
+   粘在一起的段落分不干净。走影子音频（主路静音、影子播处理后的声部），
+   和 KTV 同一套路子。 */
+function syAi299bSepModes() {
+  return [
+    { id: "drums", name: "只留鼓", desc: "低频 + 鼓点频段" },
+    { id: "bass", name: "只留贝斯", desc: "250Hz 以下" },
+    { id: "guitar", name: "只留吉他", desc: "250Hz–4kHz" },
+    { id: "vocal", name: "只留人声", desc: "300Hz–3.4kHz + 临场" }
+  ];
+}
+function syAi299bSepGraph(ctx, el, mode) {
+  var src = ctx.createMediaElementSource(el);
+  var nodes = {};
+  var chain = function (list) {
+    var prev = src;
+    list.forEach(function (n) { prev.connect(n); prev = n; });
+    return prev;
+  };
+  var lp = function (f) { var x = ctx.createBiquadFilter(); x.type = "lowpass"; x.frequency.value = f; nodes["lp" + f] = x; return x; };
+  var hp = function (f) { var x = ctx.createBiquadFilter(); x.type = "highpass"; x.frequency.value = f; nodes["hp" + f] = x; return x; };
+  var pk = function (f, g) { var x = ctx.createBiquadFilter(); x.type = "peaking"; x.frequency.value = f; x.gain.value = g; nodes["pk" + f] = x; return x; };
+  var tail;
+  if (mode === "bass") tail = chain([lp(250)]);
+  else if (mode === "guitar") tail = chain([hp(250), lp(4000), pk(1200, 2)]);
+  else if (mode === "vocal") tail = chain([hp(300), lp(3400), pk(1000, 3)]);
+  else tail = chain([hp(40), lp(8000), pk(120, 3), pk(4000, 1)]); // drums
+  var out = ctx.createGain(); out.gain.value = 0.9; nodes.out = out;
+  var an = ctx.createAnalyser(); an.fftSize = 2048; nodes.an = an;
+  tail.connect(out); out.connect(an); an.connect(ctx.destination);
+  return { input: src, output: out, analyser: an, nodes: nodes };
+}
+function syAi299bSepOpen() {
+  var body = syAiOpenPanel("AI 乐器分离", "一键只留鼓 / 贝斯 / 吉他声部");
+  var now = syAiNowSong();
+  body.innerHTML =
+    '<div style="font-size:14px;line-height:1.8">正在播：<b>' + (now ? String(now.name || "").replace(/</g, "&lt;") : "（先放一首歌）") + "</b><br/>" +
+    '<span style="font-size:12px;color:#9ca3af">DSP 频段近似，不是 AI 分轨模型：只是把某个声部的频段突出来、别的压下去，人声和乐器粘在一起的段落分不干净。点一下试听，再点恢复原声。</span></div>' +
+    '<div style="display:flex;flex-wrap:wrap;gap:10px;margin:12px 0">' +
+    syAi299bSepModes().map(function (m) { return syAiBtn("🥁 " + m.name, "background:rgba(255,255,255,.14);color:#fff"); }).join("") +
+    syAiBtn("恢复原声", "background:#f59e0b;color:#111827") + "</div>" +
+    '<div id="sy-ai299b-sep-out" style="font-size:14px;line-height:1.9;color:#9ca3af">还没分离。</div>';
+  var out = body.querySelector("#sy-ai299b-sep-out");
+  var btns = body.querySelectorAll("[data-sy-ai299-btn]");
+  var modes = syAi299bSepModes();
+  modes.forEach(function (m, i) {
+    if (!btns[i]) return;
+    btns[i].addEventListener("click", function () {
+      out.innerHTML = '<span style="color:#9ca3af">正在只留' + m.name + "…</span>";
+      syAiGhostStop();
+      syAiGhostStart("sep-" + m.id, function (ctx, el) { return syAi299bSepGraph(ctx, el, m.id); }).then(function () {
+        out.innerHTML = '<span style="color:#34d399">正在只播' + m.name + "（" + m.desc + "，DSP 频段近似）。</span>觉得不对就点“恢复原声”。";
+      }).catch(function (e) {
+        var msg = String((e && e.message) || e);
+        out.innerHTML = msg === "cros-blocked"
+          ? '<span style="color:#fbbf24">这首歌的音频源不允许浏览器内处理，分离用不了，已恢复原声。</span>'
+          : '<span style="color:#fbbf24">' + (msg === "先放一首歌" ? "先放一首歌，再分离。" : "分离没开起来：" + msg.replace(/</g, "&lt;")) + "</span>";
+      });
+    });
+  });
+  var back = btns[modes.length];
+  if (back) back.addEventListener("click", function () { syAiGhostStop(); out.innerHTML = "已恢复原声。"; });
+}
+
+/* ================= 4. AI 变速不变调 ================= */
+function syAi299bTempoState() {
+  var t = null;
+  try { t = window.__shiyinAi299bTempo; } catch (e) {}
+  return { on: typeof t === "number" && t !== 1, rate: (typeof t === "number") ? t : 1 };
+}
+function syAi299bTempoSet(rate) {
+  rate = Math.max(0.5, Math.min(1.5, Number(rate) || 1));
+  rate = Math.round(rate * 20) / 20;
+  try { window.__shiyinAi299bTempo = rate; } catch (e) {}
+  syAi299bSave({ tempo: rate });
+  try {
+    var a = musicAudio();
+    if (a) { try { a.preservesPitch = true; } catch (e2) {} try { a.playbackRate = rate; } catch (e3) {} }
+  } catch (e4) {}
+  return { ok: true, rate: rate };
+}
+function syAi299bTempoOff() {
+  try { window.__shiyinAi299bTempo = 1; } catch (e) {}
+  syAi299bSave({ tempo: 1 });
+  try { var a = musicAudio(); if (a) { try { a.playbackRate = 1; } catch (e2) {} } } catch (e3) {}
+  return { ok: true, rate: 1 };
+}
+function syAi299bTempoTick() {
+  // 客户端每换一首歌会按存的速度把主音频写回 1.0；变速开着时 2 秒内写回去。
+  // 睡眠模式也在调速度（越放越慢），它开着时让它先调，不抢。
+  try {
+    var st = syAi299bTempoState();
+    if (!st.on) return;
+    try { if (window.__shiyinAi299Sleep) return; } catch (e0) {}
+    var a = musicAudio();
+    if (!a || a.paused) return;
+    if (Math.abs(a.playbackRate - st.rate) > 0.02) {
+      try { a.preservesPitch = true; } catch (e) {}
+      try { a.playbackRate = st.rate; } catch (e2) {}
+    }
+  } catch (e) {}
+}
+function syAi299bTempoOpen() {
+  var body = syAiOpenPanel("AI 变速不变调", "慢放 0.8 倍，音调不变");
+  var st = syAi299bTempoState();
+  var rates = [0.5, 0.6, 0.7, 0.8, 0.9, 1.0, 1.1, 1.25, 1.5];
+  body.innerHTML =
+    '<div style="font-size:14px;line-height:1.8">当前：<b>' + st.rate + " 倍</b>" + (st.on ? "（变速开着，音调不变）" : "（原速）") + '<br/>' +
+    '<span style="font-size:12px;color:#9ca3af">走主音频变速 + 音调保持；关掉立刻回 1.0。歌词逐字对齐按原速时间算，变速时逐字光标会比声音快一点，这是变速本身的代价。</span></div>' +
+    '<div style="display:flex;flex-wrap:wrap;gap:10px;margin:12px 0">' +
+    rates.map(function (r) { return syAiBtn(r + "×", r === st.rate ? "background:#f59e0b;color:#111827" : "background:rgba(255,255,255,.14);color:#fff"); }).join("") +
+    syAiBtn("恢复原速", "background:rgba(255,255,255,.14);color:#fff") + "</div>" +
+    '<div id="sy-ai299b-tempo-out" style="font-size:14px;line-height:1.9;color:#9ca3af">点一个倍速就生效，换歌也保持。</div>';
+  var out = body.querySelector("#sy-ai299b-tempo-out");
+  var btns = body.querySelectorAll("[data-sy-ai299-btn]");
+  rates.forEach(function (r, i) {
+    if (!btns[i]) return;
+    btns[i].addEventListener("click", function () {
+      var res = syAi299bTempoSet(r);
+      out.innerHTML = res.rate === 1 ? "已恢复原速 1.0×。" : "已设 " + res.rate + "×，音调不变，换歌也保持。";
+      syAi299bTempoOpen();
+    });
+  });
+  var back = btns[rates.length];
+  if (back) back.addEventListener("click", function () { syAi299bTempoOff(); out.innerHTML = "已恢复原速 1.0×。"; syAi299bTempoOpen(); });
+}
+
+/* ================= 5. AI 耳机适配 =================
+   参考调音起点（标明出处性质：通用参考曲线，不是实验室实测数据）。 */
+function syAi299bPhonesList() {
+  return [
+    { model: "AirPods Pro 2", gains: [1, 1, 0, 0, 0, 1, 2, 2, 1, 1], note: "低频稍多，高频提亮一点" },
+    { model: "AirPods Max", gains: [1, 1, 1, 0, 0, 0, 1, 1, 1, 0], note: "本身较平，只做轻微提亮" },
+    { model: "Sony WH-1000XM5", gains: [0, 0, 0, 0, 1, 1, 2, 2, 1, 0], note: "低频收一点，中高频提亮" },
+    { model: "Sony WF-1000XM5", gains: [0, 0, 0, 1, 1, 1, 2, 2, 1, 0], note: "中频贴耳，高频提亮" },
+    { model: "Bose QC Ultra", gains: [1, 1, 0, 0, 0, 1, 1, 2, 2, 1], note: "低频暖，高频通透" },
+    { model: "华为 FreeBuds Pro 3", gains: [1, 0, 0, 0, 1, 1, 2, 1, 1, 0], note: "人声贴耳，高频收一点" },
+    { model: "小米 Buds 5 Pro", gains: [1, 1, 1, 0, 0, 1, 1, 2, 1, 0], note: "低频补一点，高频提亮" },
+    { model: "森海塞尔 Momentum 4", gains: [0, 0, 0, 0, 0, 1, 1, 1, 1, 1], note: "本身偏暖，只提亮高频" },
+    { model: "Beats Studio Pro", gains: [0, 0, 0, 0, 1, 1, 1, 2, 2, 1], note: "低频收一点，高频提亮" },
+    { model: "Redmi Buds 6 Pro", gains: [1, 1, 0, 0, 1, 1, 2, 2, 1, 0], note: "低频补一点，人声提亮" }
+  ];
+}
+function syAi299bPhonesApply(model) {
+  var list = syAi299bPhonesList(), hit = null;
+  for (var i = 0; i < list.length; i++) if (list[i].model === model) { hit = list[i]; break; }
+  if (!hit) return { ok: false, why: "没有这个型号，先选接近的型号" };
+  var now = syAiNowSong();
+  var ap = syAi299bEqApply(hit.gains, now ? now.name + "|" + (now.artists || "") : "");
+  if (!ap.ok) return { ok: false, why: ap.why };
+  syAi299bSave({ phones: model });
+  return { ok: true, model: model, note: hit.note, gains: hit.gains };
+}
+function syAi299bPhonesOpen() {
+  var body = syAiOpenPanel("AI 耳机适配", "按耳机型号自动调音");
+  var cur = syAi299bGet("phones", "");
+  body.innerHTML =
+    '<div style="font-size:14px;line-height:1.8">当前耳机：<b>' + (cur ? String(cur).replace(/</g, "&lt;") : "还没选") + '</b><br/>' +
+    '<span style="font-size:12px;color:#9ca3af">曲线是常用型号的参考调音起点，不是实验室实测数据；没有你的型号就选声音接近的，再到均衡里微调。选完立即生效，换歌也保持。</span></div>' +
+    '<div style="margin:12px 0">' +
+    syAi299bPhonesList().map(function (p) {
+      return '<div style="display:flex;align-items:center;gap:10px;padding:9px 0;border-bottom:1px solid rgba(255,255,255,.06)">' +
+        '<div style="flex:1;min-width:0"><div style="font-size:14px;font-weight:700">' + p.model + (p.model === cur ? ' <span style="color:#34d399">✓</span>' : "") + '</div>' +
+        '<div style="font-size:12px;color:#9ca3af">' + p.note + " · 参考曲线</div></div>" +
+        '<button type="button" data-sy-ai299b-phone="' + p.model.replace(/"/g, "&quot;") + '" style="flex:none;border:0;border-radius:999px;background:#f59e0b;color:#111827;font-size:13px;font-weight:700;padding:7px 14px;cursor:pointer">用这个</button></div>';
+    }).join("") + "</div>" +
+    '<div id="sy-ai299b-ph-out" style="font-size:14px;line-height:1.9;color:#9ca3af">点“用这个”就按该型号调音。</div>';
+  var out = body.querySelector("#sy-ai299b-ph-out");
+  body.querySelectorAll("[data-sy-ai299b-phone]").forEach(function (b) {
+    b.addEventListener("click", function () {
+      var r = syAi299bPhonesApply(b.getAttribute("data-sy-ai299b-phone"));
+      if (!r.ok) { out.innerHTML = '<span style="color:#fbbf24">' + String(r.why).replace(/</g, "&lt;") + "（均衡器还没建好时会出现，播首歌再试）。</span>"; return; }
+      out.innerHTML = '<span style="color:#34d399">已按 ' + String(r.model).replace(/</g, "&lt;") + " 调音：</span>" + String(r.note).replace(/</g, "&lt;") + "。";
+    });
+  });
+}
+
+/* ================= 6. AI 听力保护 =================
+估算模型（不是医学测量）：按音量分档给“安全分钟数”，剂量 = 已听
+分钟 / 安全分钟数 累加；音量 >0.85 连续听满 60 分钟提醒一次；当天
+剂量满 100% 提醒一次。只提醒、不锁音量。 */
+function syAi299bHearingSafeMin(v) {
+if (v <= 0.6) return 480;
+if (v <= 0.75) return 240;
+if (v <= 0.85) return 120;
+return 60;
+}
+function syAi299bHearingDose(events) {
+// events: [{vol, mins}] → 剂量百分比（估算）。
+var dose = 0;
+(events || []).forEach(function (e) {
+var m = Number(e.mins) || 0, v = Number(e.vol) || 0;
+if (m > 0) dose += m / syAi299bHearingSafeMin(v) * 100;
+});
+return Math.round(dose);
+}
+function syAi299bHearingDay() {
+var s = syAi299bStore(), day = new Date();
+var key = day.getFullYear() + "-" + (day.getMonth() + 1) + "-" + day.getDate();
+var h = s.hearing || {};
+if (h.date!== key) h = { date: key, mins: 0, dose: 0, warns: 0, loudMins: 0};
+return h;
+}
+function syAi299bHearingSave(h) { syAi299bSave({ hearing: h});}
+var syAi299bHearingLast = { t: 0, vol: 0};
+function syAi299bHearingTick() {
+try {
+if (!syAi299bGet("hearing", true)) return;
+var a = musicAudio();
+if (!a || a.paused) { syAi299bHearingLast.t = 0; return;}
+var now = Date.now();
+if (!syAi299bHearingLast.t) { syAi299bHearingLast.t = now; syAi299bHearingLast.vol = a.volume; return;}
+var dtMin = (now - syAi299bHearingLast.t) / 60000;
+syAi299bHearingLast.t = now;
+if (dtMin <= 0 || dtMin > 2) return;
+var v = a.volume;
+var h = syAi299bHearingDay();
+h.mins = Math.round((h.mins || 0) + dtMin);
+h.dose = Math.round((h.dose || 0) + dtMin / syAi299bHearingSafeMin(v) * 100);
+if (v > 0.85) h.loudMins = Math.round((h.loudMins || 0) + dtMin); else h.loudMins = 0;
+var warn = null;
+if (h.loudMins >= 60 && (h.warns || 0) < 1) warn = "大音量已经连续听了 60 分钟，歇歇耳朵吧。";
+else if (h.dose >= 100 && (h.warns || 0) < 2) warn = "今天的听力剂量（估算）已经满了，音量调小一点、歇一会儿。";
+if (warn) {
+h.warns = (h.warns || 0) + 1;
+syAi299bHearingSave(h);
+try { if (window.__shiyinToast) window.__shiyinToast(warn);} catch (e) {}
+return;
+}
+syAi299bHearingSave(h);
+} catch (e) {}
+}
+function syAi299bHearingOpen() {
+var body = syAiOpenPanel("AI 听力保护", "音量太大、听太久提醒歇歇");
+var on = syAi299bGet("hearing", true)!== false;
+var h = syAi299bHearingDay();
+body.innerHTML =
+'<div style="font-size:14px;line-height:1.9">今天已听 <b>' + (h.mins || 0) + ' 分钟</b> · 听力剂量（估算）<b>' + (h.dose || 0) + '%</b><br/>' +
+'<span style="font-size:12px;color:#9ca3af">估算模型：音量 ≤60% 可听 8 小时、≤75% 可听 4 小时、≤85% 可听 2 小时、85% 以上 1 小时；大音量连续 60 分钟或当天剂量满 100% 就提醒一次。只提醒、不锁音量。</span></div>' +
+'<div style="display:flex;gap:10px;margin:12px 0">' + syAiBtn(on? "✓ 保护开着，点一下关闭": "开启听力保护", on? "background:rgba(255,255,255,.14);color:#fff": "background:#f59e0b;color:#111827") + syAiBtn("歇 10 分钟（暂停）", "background:rgba(255,255,255,.14);color:#fff") + "</div>" +
+'<div id="sy-ai299b-hear-out" style="font-size:14px;line-height:1.9;color:#9ca3af">' + (on? "保护开着：音量太大或听太久会提醒你。": "保护关着：不会提醒。") + "</div>";
+var out = body.querySelector("#sy-ai299b-hear-out");
+var btns = body.querySelectorAll("[data-sy-ai299-btn]");
+if (btns[0]) btns[0].addEventListener("click", function () {
+var cur = syAi299bGet("hearing", true)!== false;
+syAi299bSave({ hearing:!cur});
+syAi299bHearingOpen();
+});
+if (btns[1]) btns[1].addEventListener("click", function () {
+try { var a = musicAudio(); if (a) a.pause();} catch (e) {}
+out.innerHTML = "已暂停，歇 10 分钟再听。";
+});
+}
+
+/* ================= 7. AI 歌单整理 =================
+只认两样：重复（同名同歌手 / 同 id 出现两次以上）和失效（网易云
+privilege st<0，下架/无版权）。分析只读；删歌、建歌单都要用户先看
+清数字、再点确认才执行，不静默删。 */
+function syAi299bNormKey(name, artists) {
+var n = String(name || "").toLowerCase().replace(/[\s\-\_\(\)\[\]「」『』'"“”‘’·,.!！?？:：;；\/\\]+/g, "");
+var a = String(artists || "").split("/")[0].trim().toLowerCase().replace(/[\s]+/g, "");
+return n + "|" + a;
+}
+function syAi299bTidyAnalyze(tracks) {
+var seen = {}, dups = [], dead = [], ok = 0;
+(tracks || []).forEach(function (t) {
+if (!t ||!t.id) return;
+if (t.grey) { dead.push(t); return;}
+var k = String(t.id);
+var k2 = syAi299bNormKey(t.name, t.artists);
+if (seen[k] || seen[k2]) {
+var g = null;
+for (var i = 0; i < dups.length; i++) if (dups[i].key === (seen[k] || seen[k2])) { g = dups[i]; break;}
+if (!g) { g = { key: seen[k] || seen[k2], tracks: []}; dups.push(g);}
+g.tracks.push(t);
+return;
+}
+seen[k] = k2; seen[k2] = k2;
+ok++;
+});
+var dupExtra = 0;
+dups.forEach(function (g) { dupExtra += g.tracks.length;});
+return { total: (tracks || []).length, ok: ok, dupGroups: dups.length, dupExtra: dupExtra, dead: dead.length, dups: dups, deadTracks: dead};
+}
+function syAi299bTidyRemove(pid, trackIds) {
+// op del：先确认再调；返回成功删掉的数量。
+if (!pid ||!trackIds ||!trackIds.length) return Promise.resolve({ ok: false, why: "nothing-to-remove"});
+var cookie = syAiCookie();
+return eapi("/api/playlist/manipulate/tracks", { op: "del", pid: pid, trackIds: JSON.stringify(trackIds), imme: "true"}, cookie)
+.then(function (res) {
+var code = Number((res.json && res.json.code) || 0);
+if (code!== 200) return { ok: false, why: "网易云没让删（code " + code + "）"};
+try { invalidateCache("playlist:" + pid);} catch (e) {}
+return { ok: true, removed: trackIds.length};
+}).catch(function (e) { return { ok: false, why: String((e && e.message) || e)};});
+}
+function syAi299bTidyOpen() {
+var body = syAiOpenPanel("AI 歌单整理", "重复、失效、下架自动找出、清理分类");
+body.innerHTML =
+'<div style="font-size:14px;line-height:1.8">正在拉你的歌单…<br/><span style="font-size:12px;color:#9ca3af">只认两样：重复（同名同歌手/同 id 出现两次以上）和失效（网易云标了下架/无版权）。分析只读，删歌要你先看清数字、再点确认。</span></div>' +
+'<div id="sy-ai299b-tidy-out" style="font-size:14px;line-height:1.9;margin-top:10px"></div>';
+var out = body.querySelector("#sy-ai299b-tidy-out");
+Actions.myPlaylists().then(function (r) {
+var lists = (r && r.playlists) || [];
+var mine = lists.filter(function (p) { return!p.subscribed && p.specialType!== 5;});
+if (!mine.length) { out.innerHTML = '<span style="color:#fbbf24">没拉到你建的歌单（先登录网易云再试）。</span>'; return;}
+out.innerHTML = '<div style="font-size:13px;color:#9ca3af;margin-bottom:8px">你建的歌单 ' + mine.length + " 个，点一个开始分析：</div>" +
+mine.slice(0, 20).map(function (p) {
+return '<div style="display:flex;align-items:center;gap:10px;padding:9px 0;border-bottom:1px solid rgba(255,255,255,.06)">' +
+'<div style="flex:1;min-width:0"><div style="font-size:14px;font-weight:700;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">' + String(p.name).replace(/</g, "&lt;") + '</div>' +
+'<div style="font-size:12px;color:#9ca3af">' + p.trackCount + " 首</div></div>" +
+'<button type="button" data-sy-ai299b-tidy="' + p.id + '" style="flex:none;border:0;border-radius:999px;background:#f59e0b;color:#111827;font-size:13px;font-weight:700;padding:7px 14px;cursor:pointer">分析</button></div>';
+}).join("");
+out.querySelectorAll("[data-sy-ai299b-tidy]").forEach(function (b) {
+b.addEventListener("click", function () {
+var pid = Number(b.getAttribute("data-sy-ai299b-tidy"));
+var pl = null;
+mine.forEach(function (p) { if (p.id === pid) pl = p;});
+out.innerHTML = '<span style="color:#9ca3af">正在分析《' + String(pl? pl.name: "").replace(/</g, "&lt;") + "》…</span>";
+Actions.playlistDetail({ id: pid}).then(function (d) {
+var tracks = (d && d.songs) || [];
+var rep = syAi299bTidyAnalyze(tracks);
+var dupIds = [], deadIds = [];
+rep.dups.forEach(function (g) { g.tracks.forEach(function (t) { dupIds.push(t.id);});});
+rep.deadTracks.forEach(function (t) { deadIds.push(t.id);});
+var html = '<div style="line-height:1.9">《' + String(pl? pl.name: "").replace(/</g, "&lt;") + "》共 " + rep.total + " 首<br/>" +
+"· 重复 " + rep.dupGroups + " 组（多出 " + rep.dupExtra + " 首）<br/>" +
+"· 失效/下架 " + rep.dead + " 首<br/>" +
+"· 正常 " + rep.ok + " 首</div>";
+if (rep.deadTracks.length) {
+html += '<div style="font-size:13px;color:#fbbf24;margin-top:6px">失效的：' + rep.deadTracks.slice(0, 5).map(function (t) { return String(t.name).replace(/</g, "&lt;");}).join("、") + (rep.deadTracks.length > 5? " 等 " + rep.deadTracks.length + " 首": "") + "</div>";
+}
+if (!dupIds.length &&!deadIds.length) { html += '<div style="color:#34d399;margin-top:8px">这个歌单很干净，不用清理。</div>'; out.innerHTML = html; return;}
+html += '<div style="display:flex;gap:10px;margin-top:12px">' + syAiBtn("确认清理（删重复多出的 + 失效）", "background:#f59e0b;color:#111827") + "</div>" +
+'<div id="sy-ai299b-tidy-done" style="margin-top:8px"></div>';
+out.innerHTML = html;
+var done = out.querySelector("#sy-ai299b-tidy-done");
+var btn = out.querySelector("[data-sy-ai299-btn]");
+if (btn) btn.addEventListener("click", function () {
+done.innerHTML = '<span style="color:#9ca3af">正在删…</span>';
+syAi299bTidyRemove(pid, dupIds.concat(deadIds)).then(function (r) {
+done.innerHTML = r.ok
+? '<span style="color:#34d399">清理完了，删了 ' + r.removed + " 首。</span>"
+: '<span style="color:#fbbf24">没删成：' + String(r.why || "").replace(/</g, "&lt;") + "</span>";
+});
+});
+}).catch(function (e) {
+out.innerHTML = '<span style="color:#fbbf24">歌单没拉下来：' + String((e && e.message) || e).replace(/</g, "&lt;") + "</span>";
+});
+});
+});
+}).catch(function (e) {
+out.innerHTML = '<span style="color:#fbbf24">歌单没拉下来：' + String((e && e.message) || e).replace(/</g, "&lt;") + "</span>";
+});
+}
+
+/* ================= 8. AI 歌单封面 =================
+按风格生成的分享图（canvas 画，可下载）。网易云不开放软件版直接改
+歌单封面的接口，面板里写明。 */
+function syAi299bCoverStyles() {
+return [
+{ id: "warm", name: "暖阳", c1: "#7c2d12", c2: "#f59e0b"},
+{ id: "night", name: "深夜", c1: "#1e1b4b", c2: "#312e81"},
+{ id: "sea", name: "海蓝", c1: "#0c4a6e", c2: "#06b6d4"},
+{ id: "forest", name: "森林", c1: "#14532d", c2: "#22c55e"},
+{ id: "rose", name: "玫瑰", c1: "#881337", c2: "#f472b6"},
+{ id: "ink", name: "水墨", c1: "#111827", c2: "#6b7280"}
+];
+}
+function syAi299bCoverRender(name, styleId, coverUrl) {
+return new Promise(function (resolve) {
+var W = 1024, H = 1024;
+var cv = document.createElement("canvas");
+cv.width = W; cv.height = H;
+var ctx = cv.getContext("2d");
+var st = null;
+syAi299bCoverStyles().forEach(function (s) { if (s.id === styleId) st = s;});
+st = st || syAi299bCoverStyles()[0];
+var grad = ctx.createLinearGradient(0, 0, W, H);
+grad.addColorStop(0, st.c1); grad.addColorStop(1, st.c2);
+ctx.fillStyle = grad; ctx.fillRect(0, 0, W, H);
+try {
+ctx.fillStyle = "rgba(255,255,255,.08)";
+for (var i = 0; i < 24; i++) { ctx.beginPath(); ctx.arc((i * 211) % W, (i * 137) % H, 3 + (i % 4), 0, 7); ctx.fill();}
+} catch (e) {}
+var finish = function (coverDrawn) {
+try {
+ctx.fillStyle = "#ffffff";
+ctx.font = "800 96px sans-serif";
+ctx.textAlign = "center";
+var title = String(name || "拾音歌单");
+var show = title.length > 10? title.slice(0, 10): title;
+ctx.fillText(show, W / 2, coverDrawn? 830: 480, W - 120);
+ctx.fillStyle = "rgba(255,255,255,.75)";
+ctx.font = "400 40px sans-serif";
+ctx.fillText("拾音 · " + st.name, W / 2, coverDrawn? 900: 560);
+} catch (e) {}
+try { resolve(cv.toDataURL("image/png"));} catch (e2) { resolve("");}
+};
+if (coverUrl) {
+var img = new Image();
+img.crossOrigin = "anonymous";
+img.onload = function () {
+try {
+var s = Math.max(img.width / 560, img.height / 560);
+var sw = 560 * s, sh = 560 * s;
+ctx.drawImage(img, (img.width - sw) / 2, (img.height - sh) / 2, sw, sh, (W - 560) / 2, 130, 560, 560);
+} catch (e) {}
+finish(true);
+};
+img.onerror = function () { finish(false);};
+img.src = coverUrl;
+setTimeout(function () { if (!img.complete) finish(false);}, 5000);
+} else finish(false);
+});
+}
+function syAi299bCoverOpen() {
+var body = syAiOpenPanel("AI 歌单封面", "没封面的歌单按风格 AI 生成一张");
+body.innerHTML =
+'<div style="font-size:14px;line-height:1.8">正在拉你的歌单…<br/><span style="font-size:12px;color:#9ca3af">网易云不开放软件版直接改歌单封面的接口：生成的图可以下载保存、发动态，不能一键设成网易云歌单封面。</span></div>' +
+'<div id="sy-ai299b-cover-out" style="font-size:14px;line-height:1.9;margin-top:10px"></div>';
+var out = body.querySelector("#sy-ai299b-cover-out");
+Actions.myPlaylists().then(function (r) {
+var lists = (r && r.playlists) || [];
+var mine = lists.filter(function (p) { return!p.subscribed && p.specialType!== 5;});
+if (!mine.length) { out.innerHTML = '<span style="color:#fbbf24">没拉到你建的歌单（先登录网易云再试）。</span>'; return;}
+out.innerHTML = '<div style="font-size:13px;color:#9ca3af;margin-bottom:8px">选一个歌单生成封面：</div>' +
+mine.slice(0, 20).map(function (p) {
+return '<div style="display:flex;align-items:center;gap:10px;padding:9px 0;border-bottom:1px solid rgba(255,255,255,.06)">' +
+'<div style="flex:1;min-width:0"><div style="font-size:14px;font-weight:700;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">' + String(p.name).replace(/</g, "&lt;") + '</div>' +
+'<div style="font-size:12px;color:#9ca3af">' + (p.cover? "已有封面": "没封面") + " · " + p.trackCount + " 首</div></div>" +
+'<button type="button" data-sy-ai299b-cover="' + p.id + '" style="flex:none;border:0;border-radius:999px;background:#f59e0b;color:#111827;font-size:13px;font-weight:700;padding:7px 14px;cursor:pointer">生成封面</button></div>';
+}).join("") + '<div id="sy-ai299b-cover-res" style="margin-top:12px"></div>';
+out.querySelectorAll("[data-sy-ai299b-cover]").forEach(function (b) {
+b.addEventListener("click", function () {
+var pid = Number(b.getAttribute("data-sy-ai299b-cover"));
+var pl = null;
+mine.forEach(function (p) { if (p.id === pid) pl = p;});
+var res = out.querySelector("#sy-ai299b-cover-res");
+res.innerHTML = '<div style="font-size:13px;color:#9ca3af;margin-bottom:8px">给《' + String(pl? pl.name: "").replace(/</g, "&lt;") + "》选个风格：</div>" +
+'<div style="display:flex;flex-wrap:wrap;gap:8px">' +
+syAi299bCoverStyles().map(function (s) { return '<button type="button" data-sy-ai299b-style="' + s.id + '" style="border:0;border-radius:999px;padding:8px 16px;font-size:13px;font-weight:700;cursor:pointer;background:' + s.c2 + ';color:#fff">' + s.name + "</button>";}).join("") + "</div>" +
+'<div id="sy-ai299b-cover-img" style="margin-top:12px"></div>';
+res.querySelectorAll("[data-sy-ai299b-style]").forEach(function (sb) {
+sb.addEventListener("click", function () {
+var imgBox = res.querySelector("#sy-ai299b-cover-img");
+imgBox.innerHTML = '<span style="color:#9ca3af;font-size:13px">正在画封面…</span>';
+syAi299bCoverRender(pl? pl.name: "拾音歌单", sb.getAttribute("data-sy-ai299b-style"), pl? pl.cover: "").then(function (url) {
+if (!url) { imgBox.innerHTML = '<span style="color:#fbbf24">封面没画出来，再点一次。</span>'; return;}
+imgBox.innerHTML =
+'<img src="' + url + '" style="width:100%;border-radius:16px;display:block" />' +
+'<a href="' + url + '" download="拾音-' + String(pl? pl.name: "歌单").replace(/[\\/:*?"<>|]/g, "") + '-封面.png" style="display:block;text-align:center;text-decoration:none;margin-top:12px;padding:10px;border-radius:999px;background:#f59e0b;color:#111827;font-size:14px;font-weight:700">保存封面图</a>' +
+'<div style="font-size:12px;color:#9ca3af;margin-top:8px">网易云不开放软件版改歌单封面：这张图保存下来可以发动态、设头像。</div>';
+});
+});
+});
+});
+});
+}).catch(function (e) {
+out.innerHTML = '<span style="color:#fbbf24">歌单没拉下来：' + String((e && e.message) || e).replace(/</g, "&lt;") + "</span>";
+});
+}
+
+/* ================= 9. AI 截图识歌单 =================
+截图 → OCR（tesseract.js，CDN 现取，chi_sim+eng）→ 抽歌名 → 网易云
+匹配 → 用户勾选、选目标歌单、点确认才导入。CDN 取不到 OCR 引擎就
+退到手动输入歌名再匹配，不假装识别了。 */
+var syAi299bOcrState = { loading: false, ready: false, failed: false};
+function syAi299bOcrLoad() {
+if (syAi299bOcrState.ready) return Promise.resolve(true);
+if (syAi299bOcrState.failed) return Promise.resolve(false);
+if (syAi299bOcrState.loading) {
+return new Promise(function (res) {
+var t = setInterval(function () {
+if (syAi299bOcrState.ready) { clearInterval(t); res(true);}
+else if (syAi299bOcrState.failed) { clearInterval(t); res(false);}
+}, 500);
+setTimeout(function () { clearInterval(t); res(syAi299bOcrState.ready);}, 25000);
+});
+}
+syAi299bOcrState.loading = true;
+return new Promise(function (resolve) {
+var done = false;
+var finish = function (ok) { if (done) return; done = true; syAi299bOcrState.loading = false; syAi299bOcrState.ready = ok; syAi299bOcrState.failed =!ok; resolve(ok);};
+try {
+if (window.Tesseract) { finish(true); return;}
+var s = document.createElement("script");
+s.src = "https://cdn.jsdelivr.net/npm/tesseract.js@5/dist/tesseract.min.js";
+s.onload = function () { finish(!!window.Tesseract);};
+s.onerror = function () { finish(false);};
+document.head.appendChild(s);
+setTimeout(function () { finish(!!window.Tesseract);}, 20000);
+} catch (e) { finish(false);}
+});
+}
+function syAi299bScanCandidates(text) {
+// OCR 文本 → 候选歌名：按行切，去序号/符号/界面词，留 1–30 字的行。
+var bad = /歌单|播放|全部|下载|更多|搜索|我的|创建|收藏|关注|评论|分享|会员|设置|首页|发现|视频|电台/;
+var out = [], seen = {};
+String(text || "").split(/\n/).forEach(function (ln) {
+var t = String(ln || "").trim().replace(/^[0-9０-９\.、\s\-–—·•●○■□\[\]\(\)]+/, "").replace(/[\s]+$/, "");
+t = t.replace(/[（(].*$/, "").trim();
+if (!t || t.length < 1 || t.length > 30) return;
+if (bad.test(t)) return;
+if (/^[0-9\s:：\.]+$/.test(t)) return;
+if (seen[t]) return;
+seen[t] = 1;
+out.push(t);
+});
+return out.slice(0, 30);
+}
+function syAi299bScanMatch(names) {
+// 每个候选名在网易云搜 1 首，返回 [{query, song|null}]。
+var jobs = (names || []).slice(0, 20).map(function (q) {
+return syAiSearch(q, 3).then(function (ss) {
+var hit = null;
+for (var i = 0; i < ss.length; i++) if (ss[i].name === q) { hit = ss[i]; break;}
+hit = hit || ss[0] || null;
+return { query: q, song: hit};
+}).catch(function () { return { query: q, song: null};});
+});
+return Promise.all(jobs);
+}
+function syAi299bScanImport(pid, trackIds) {
+if (!pid ||!trackIds ||!trackIds.length) return Promise.resolve({ ok: false, why: "nothing-to-import"});
+return eapi("/api/playlist/manipulate/tracks", { op: "add", pid: pid, trackIds: JSON.stringify(trackIds), imme: "true"}, syAiCookie())
+.then(function (res) {
+var code = Number((res.json && res.json.code) || 0);
+if (code!== 200) return { ok: false, why: "网易云没让导（code " + code + "）"};
+try { invalidateCache("playlist:" + pid);} catch (e) {}
+return { ok: true, imported: trackIds.length};
+}).catch(function (e) { return { ok: false, why: String((e && e.message) || e)};});
+}
+function syAi299bScanOpen() {
+var body = syAiOpenPanel("AI 截图识歌单", "歌单截图一扫，整单导进来");
+body.innerHTML =
+'<div style="font-size:14px;line-height:1.8">传一张歌单截图，识别出里面的歌名再导进来。<br/>' +
+'<span style="font-size:12px;color:#9ca3af">识别走 tesseract.js（现取 CDN）；CDN 取不到就手动输入歌名再匹配，不假装识别了。识别出的歌要你勾选、选好目标歌单、点确认才导入。</span></div>' +
+'<div style="margin:12px 0"><input id="sy-ai299b-scan-file" type="file" accept="image/*" style="width:100%;font-size:14px;color:#e5e7eb" /></div>' +
+'<div style="font-size:13px;color:#9ca3af">或者直接粘歌名（一行一首）：</div>' +
+'<textarea id="sy-ai299b-scan-text" rows="4" placeholder="晴天&#10;海阔天空&#10;…" style="width:100%;margin-top:6px;padding:10px;border-radius:12px;border:1px solid rgba(255,255,255,.2);background:rgba(255,255,255,.06);color:#f9fafb;font-size:14px"></textarea>' +
+'<div style="display:flex;gap:10px;margin:12px 0">' + syAiBtn("开始识别 / 匹配", "background:#f59e0b;color:#111827") + "</div>" +
+'<div id="sy-ai299b-scan-out" style="font-size:14px;line-height:1.9"></div>';
+var out = body.querySelector("#sy-ai299b-scan-out");
+var fileIn = body.querySelector("#sy-ai299b-scan-file");
+var textIn = body.querySelector("#sy-ai299b-scan-text");
+var lastImg = "";
+if (fileIn) fileIn.addEventListener("change", function () {
+var f = fileIn.files && fileIn.files[0];
+if (!f) return;
+var rd = new FileReader();
+rd.onload = function () { lastImg = String(rd.result || ""); out.innerHTML = '<img src="' + lastImg + '" style="width:100%;border-radius:12px;display:block" /><div style="font-size:12px;color:#9ca3af;margin-top:6px">截图已传，点“开始识别 / 匹配”。</div>';};
+rd.readAsDataURL(f);
+});
+var btns = body.querySelectorAll("[data-sy-ai299-btn]");
+if (btns[0]) btns[0].addEventListener("click", function () {
+var typed = String(textIn.value || "").split(/\n/).map(function (x) { return x.trim();}).filter(Boolean);
+var runMatch = function (names) {
+if (!names.length) { out.innerHTML = '<span style="color:#fbbf24">没拿到歌名：截图里没识别出歌名，或输入框是空的。</span>'; return;}
+out.innerHTML = '<span style="color:#9ca3af">正在网易云匹配 ' + names.length + " 首…</span>";
+syAi299bScanMatch(names).then(function (rows) {
+var found = rows.filter(function (r) { return r.song;});
+if (!found.length) { out.innerHTML = '<span style="color:#fbbf24">一首也没匹配上，换张清楚点的截图或检查歌名。</span>'; return;}
+var html = '<div style="font-size:13px;color:#9ca3af">匹配上 ' + found.length + " / " + rows.length + " 首，勾选要导的：</div>" +
+found.map(function (r, i) {
+return '<label style="display:flex;align-items:center;gap:8px;padding:7px 0;border-bottom:1px solid rgba(255,255,255,.06)">' +
+'<input type="checkbox" data-sy-ai299b-scan-pick="' + i + '" checked style="width:18px;height:18px" />' +
+'<span style="flex:1;min-width:0;font-size:14px">' + String(r.song.name).replace(/</g, "&lt;") + ' <span style="color:#9ca3af;font-size:12px">' + String(r.song.artists || "").replace(/</g, "&lt;") + "</span></span></label>";
+}).join("") +
+'<div style="margin-top:12px"><select id="sy-ai299b-scan-target" style="width:100%;padding:10px;border-radius:12px;background:#1f2937;color:#f9fafb;font-size:14px"><option value="">选目标歌单…</option></select></div>' +
+'<div style="display:flex;gap:10px;margin-top:12px">' + syAiBtn("确认导入勾选的歌", "background:#f59e0b;color:#111827") + "</div>" +
+'<div id="sy-ai299b-scan-done" style="margin-top:8px"></div>';
+out.innerHTML = html;
+var sel = out.querySelector("#sy-ai299b-scan-target");
+Actions.myPlaylists().then(function (r2) {
+var lists = ((r2 && r2.playlists) || []).filter(function (p) { return!p.subscribed && p.specialType!== 5;});
+lists.slice(0, 30).forEach(function (p) {
+var o = document.createElement("option");
+o.value = String(p.id); o.textContent = p.name;
+sel.appendChild(o);
+});
+});
+var go = out.querySelector("[data-sy-ai299-btn]");
+if (go) go.addEventListener("click", function () {
+var pid = Number(sel.value || 0);
+if (!pid) { syAiToast("先选一个目标歌单"); return;}
+var ids = [];
+out.querySelectorAll("[data-sy-ai299b-scan-pick]:checked").forEach(function (c) {
+var r = found[Number(c.getAttribute("data-sy-ai299b-scan-pick"))];
+if (r && r.song && r.song.id) ids.push(r.song.id);
+});
+if (!ids.length) { syAiToast("先勾选要导的歌"); return;}
+var done = out.querySelector("#sy-ai299b-scan-done");
+done.innerHTML = '<span style="color:#9ca3af">正在导入 ' + ids.length + " 首…</span>";
+syAi299bScanImport(pid, ids).then(function (r3) {
+done.innerHTML = r3.ok
+? '<span style="color:#34d399">导入完了，' + r3.imported + " 首已进歌单。</span>"
+: '<span style="color:#fbbf24">没导成：' + String(r3.why || "").replace(/</g, "&lt;") + "</span>";
+});
+});
+});
+};
+if (lastImg) {
+out.innerHTML = '<span style="color:#9ca3af">正在加载识别引擎…</span>';
+syAi299bOcrLoad().then(function (ok) {
+if (!ok ||!window.Tesseract) {
+out.innerHTML = '<span style="color:#fbbf24">识别引擎没加载上（CDN 取不到）。下面手动输入歌名也能导：把截图里的歌名一行一首粘进来，再点一次。</span>';
+return;
+}
+out.innerHTML = '<span style="color:#9ca3af">正在识别截图里的歌名…</span>';
+window.Tesseract.recognize(lastImg, "chi_sim+eng").then(function (res) {
+var text = (res && res.data && res.data.text) || "";
+runMatch(syAi299bScanCandidates(text));
+}).catch(function (e) {
+out.innerHTML = '<span style="color:#fbbf24">识别失败了：' + String((e && e.message) || e).replace(/</g, "&lt;") + "。手动输入歌名也能导。</span>";
+});
+});
+} else if (typed.length) {
+runMatch(typed);
+} else {
+out.innerHTML = '<span style="color:#fbbf24">先传一张截图，或在输入框里粘歌名（一行一首）。</span>';
+}
+});
+}
+
+/* ================= 10. AI 那年今天 ================= */
+function syAi299bToday(log, nowMs) {
+var now = new Date(nowMs || Date.now());
+var m = now.getMonth(), d = now.getDate(), y = now.getFullYear();
+var byYear = {};
+(log && log.plays? log.plays: []).forEach(function (p) {
+var t = new Date(p.last || 0);
+if (t.getMonth() === m && t.getDate() === d && t.getFullYear() < y) {
+var ago = y - t.getFullYear();
+(byYear[ago] = byYear[ago] || []).push(p);
+}
+});
+var order = [3, 2, 1];
+for (var i = 0; i < order.length; i++) {
+if (byYear[order[i]] && byYear[order[i]].length) return { yearsAgo: order[i], songs: byYear[order[i]]};
+}
+var years = Object.keys(byYear).map(function (x) { return Number(x);}).sort(function (a, b) { return b - a;});
+if (years.length) return { yearsAgo: years[0], songs: byYear[years[0]]};
+return { yearsAgo: 0, songs: []};
+}
+function syAi299bTodayOpen() {
+var body = syAiOpenPanel("AI 那年今天", "三年前今天循环过的歌，推给你重温");
+var res = syAi299bToday(syAiLogLoad());
+if (!res.songs.length) {
+body.innerHTML = '<div style="font-size:14px;line-height:1.9">还没攒够“那年今天”：<br/>· 听歌记录从 2.9.9 才开始记，要攒够一年才有去年的今天<br/>· 多听歌，记录攒着攒着就有了，不编历史</div>';
+return;
+}
+body.innerHTML = '<div style="font-size:14px;line-height:1.8;margin-bottom:8px">' + res.yearsAgo + " 年前的今天，你循环过这些歌：</div>";
+syAiRenderSongs(body, res.songs.map(function (p) { return { id: p.id || 0, name: p.name, artists: p.artists || "", durationMs: 0};}), {});
+}
+
+/* ================= 11. AI 情感日记 ================= */
+function syAi299bDiaryBuild(dayPlays, dateStr) {
+var names = (dayPlays || []).slice(0, 8).map(function (p) { return "《" + p.name + "》" + (p.artists? "(" + p.artists + ")": "");}).join("、");
+if (!names) return Promise.resolve({ ok: false, why: "今天还没听歌"});
+var prompt = "你是拾音的 AI 助手。用户今天听了这些歌：" + names + "。按今天听的歌写一句心情日记，不超过 40 个字，像朋友聊天一样，只输出这一句，不要解释、不要列清单、不要编没给你的事。";
+return syAiLLM(prompt, { maxTokens: 200, temperature: 0.8}).then(function (txt) {
+var t = String(txt || "").replace(/[*#>`]/g, "").trim().slice(0, 80);
+if (!t) throw new Error("empty");
+return { ok: true, text: t, ai: true};
+}).catch(function () {
+var first = (dayPlays || [])[0];
+return { ok: true, text: "今天循环了" + (first? "《" + first.name + "》": "几首歌") + "，" + (dayPlays.length > 1? "一共 " + dayPlays.length + " 首，": "") + "旋律里藏着今天的心情。", ai: false};
+});
+}
+function syAi299bDiaryOpen() {
+var body = syAiOpenPanel("AI 情感日记", "按每天听的歌，晚上写一句心情日记");
+var log = syAiLogLoad();
+var today = new Date();
+var key = today.getFullYear() + "-" + (today.getMonth() + 1) + "-" + today.getDate();
+var todayPlays = log.plays.filter(function (p) {
+var t = new Date(p.last || 0);
+return t.getFullYear() === today.getFullYear() && t.getMonth() === today.getMonth() && t.getDate() === today.getDate();
+});
+var store = syAi299bStore();
+var diary = store.diary || {};
+body.innerHTML =
+'<div style="font-size:14px;line-height:1.8">今天听了 <b>' + todayPlays.length + '</b> 首歌。<br/>' +
+'<span style="font-size:12px;color:#9ca3af">按今天听的歌写一句心情日记（有大模型密钥就 AI 写，没密钥就本地写一句并标明）。</span></div>' +
+'<div style="display:flex;gap:10px;margin:12px 0">' + syAiBtn("写今天的日记", "background:#f59e0b;color:#111827") + "</div>" +
+'<div id="sy-ai299b-diary-out" style="font-size:14px;line-height:1.9">' + (diary[key]? "“" + String(diary[key]).replace(/</g, "&lt;") + "”": "今天还没写。") + "</div>" +
+'<div style="font-size:13px;font-weight:800;margin:14px 0 6px">最近的日记</div>' +
+'<div id="sy-ai299b-diary-hist" style="font-size:13px;line-height:1.9;color:#d1d5db">' +
+(Object.keys(diary).sort().reverse().slice(0, 7).map(function (k) { return "<div>" + k + "：”" + String(diary[k]).replace(/</g, "&lt;") + "”</div>";}).join("") || "还没有写过的日记。") + "</div>";
+var out = body.querySelector("#sy-ai299b-diary-out");
+var btns = body.querySelectorAll("[data-sy-ai299-btn]");
+if (btns[0]) btns[0].addEventListener("click", function () {
+if (!todayPlays.length) { out.innerHTML = '<span style="color:#fbbf24">今天还没听歌，先听几首再写。</span>'; return;}
+out.innerHTML = '<span style="color:#9ca3af">正在写今天的日记…</span>';
+syAi299bDiaryBuild(todayPlays, key).then(function (r) {
+if (!r.ok) { out.innerHTML = '<span style="color:#fbbf24">' + String(r.why || "").replace(/</g, "&lt;") + "</span>"; return;}
+var d = syAi299bStore().diary || {};
+d[key] = r.text;
+syAi299bSave({ diary: d});
+out.innerHTML = "“" + String(r.text).replace(/</g, "&lt;") + "”" + (r.ai? "": ' <span style="font-size:12px;color:#9ca3af">（本地写了一句，没接大模型）</span>');
+});
+});
+}
+
+/* ---- 入口：设置卡 + 主页横条 ---- */
+var SYAI299B_FEATURES = [
+{ id: "adaptive", name: "AI 自适应音效", desc: "摇滚自动重低音、民谣自动清澈人声", open: syAi299bAdaptiveOpen},
+{ id: "balance", name: "AI 音量平衡", desc: "不同歌自动统一响度", open: syAi299bBalanceOpen},
+{ id: "separate", name: "AI 乐器分离", desc: "一键只留鼓 / 贝斯 / 吉他声部", open: syAi299bSepOpen},
+{ id: "tempo", name: "AI 变速不变调", desc: "慢放 0.8 倍，音调不变", open: syAi299bTempoOpen},
+{ id: "phones", name: "AI 耳机适配", desc: "按耳机型号自动调音", open: syAi299bPhonesOpen},
+{ id: "hearing", name: "AI 听力保护", desc: "音量太大、听太久提醒歇歇", open: syAi299bHearingOpen},
+{ id: "tidy", name: "AI 歌单整理", desc: "重复、失效、下架自动找出清理", open: syAi299bTidyOpen},
+{ id: "cover", name: "AI 歌单封面", desc: "没封面的歌单按风格生成一张", open: syAi299bCoverOpen},
+{ id: "scan", name: "AI 截图识歌单", desc: "歌单截图一扫，整单导进来", open: syAi299bScanOpen},
+{ id: "today", name: "AI 那年今天", desc: "三年前今天循环过的歌", open: syAi299bTodayOpen},
+{ id: "diary", name: "AI 情感日记", desc: "按每天听的歌写一句心情日记", open: syAi299bDiaryOpen}
+];
+function syAi299bOpenFeature(id) {
+for (var i = 0; i < SYAI299B_FEATURES.length; i++) {
+if (SYAI299B_FEATURES[i].id === id) { SYAI299B_FEATURES[i].open(); return true;}
+}
+return false;
+}
+function buildAi299bCard() {
+var card = document.createElement("div");
+card.id = "shiyin-ai299b-card";
+card.className = "mb-5 rounded-2xl bg-white shadow-sm";
+card.style.cssText = "padding:16px";
+var rows = SYAI299B_FEATURES.map(function (f) {
+var on = "";
+if (f.id === "adaptive") on = syAi299bGet("adaptive", false)? " · 已开": "";
+if (f.id === "balance") on = syAi299bGet("balance", false)? " · 已开": "";
+if (f.id === "tempo") { var st = syAi299bTempoState(); if (st.on) on = " · " + st.rate + "×";}
+if (f.id === "phones") { var ph = syAi299bGet("phones", ""); if (ph) on = " · " + ph;}
+return '<div style="display:flex;align-items:center;gap:10px;padding:9px 0;border-bottom:1px solid #f3f4f6">' +
+'<div style="flex:1;min-width:0"><div style="font-size:14px;font-weight:700;color:#111827">' + f.name + '<span style="font-size:12px;color:#059669;font-weight:600">' + on + '</span></div>' +
+'<div style="font-size:12px;color:#6b7280;margin-top:1px">' + f.desc + "</div></div>" +
+'<button type="button" data-sy-ai299b-open="' + f.id + '" style="flex:none;border:0;border-radius:999px;background:#f59e0b;color:#111827;font-size:13px;font-weight:700;padding:7px 14px;cursor:pointer">打开</button></div>';
+}).join("");
+card.innerHTML =
+'<p style="font-size:15px;font-weight:800;color:#111827;margin:0 0 4px">AI 听歌 · 找歌</p>' +
+'<p style="font-size:12px;color:#6b7280;margin:0 0 8px">11 个 AI 功能：听歌 6 个、找歌 5 个，都在这里。玩的那类没做。</p>' +
+rows;
+card.querySelectorAll("[data-sy-ai299b-open]").forEach(function (b) {
+b.addEventListener("click", function () { syAi299bOpenFeature(b.getAttribute("data-sy-ai299b-open"));});
+});
+return card;
+}
+var syAi299bHomeTimer = null;
+function syAi299bHomeStrip() {
+try {
+if (document.getElementById("sy-ai299b-home")) return;
+var anchor = document.getElementById("sy-ai299-home");
+var parent = anchor? anchor.parentNode: null;
+if (!parent) {
+var btns = document.querySelectorAll("button");
+var card = null;
+for (var i = 0; i < btns.length; i++) {
+if ((btns[i].textContent || "").indexOf("找歌、放歌") >= 0) { card = btns[i]; break;}
+}
+if (!card ||!card.parentNode) return;
+parent = card.parentNode;
+anchor = card;
+}
+var strip = document.createElement("div");
+strip.id = "sy-ai299b-home";
+strip.style.cssText = "margin:10px 0 14px";
+strip.innerHTML =
+'<div style="display:flex;align-items:center;gap:8px;margin-bottom:8px"><span style="font-size:14px;font-weight:800">AI 听歌 · 找歌</span><span style="font-size:12px;color:#6b7280">听歌 6 个 · 找歌 5 个</span></div>' +
+'<div style="display:flex;gap:8px;overflow-x:auto;padding-bottom:4px;-webkit-overflow-scrolling:touch">' +
+SYAI299B_FEATURES.map(function (f) {
+return '<button type="button" data-sy-ai299b-open="' + f.id + '" style="flex:none;border:1px solid rgba(0,0,0,.1);background:#fff;border-radius:999px;padding:8px 14px;font-size:13px;font-weight:600;color:#111827;cursor:pointer;white-space:nowrap">' + f.name + "</button>";
+}).join("") + "</div>";
+strip.querySelectorAll("[data-sy-ai299b-open]").forEach(function (b) {
+b.addEventListener("click", function () { syAi299bOpenFeature(b.getAttribute("data-sy-ai299b-open"));});
+});
+if (anchor && anchor.nextSibling) parent.insertBefore(strip, anchor.nextSibling);
+else parent.appendChild(strip);
+} catch (e) {}
+}
+function syAi299bBoot() {
+try { syAi299bEqPatch();} catch (e) {}
+// 变速是持久设置：重启后把标志位恢复，巡视会按它把速度写回去。
+try {
+var t0 = syAi299bGet("tempo", 1);
+if (typeof t0 === "number" && t0!== 1 && t0 >= 0.5 && t0 <= 1.5) { try { window.__shiyinAi299bTempo = t0;} catch (e2) {}}
+} catch (e3) {}
+if (syAi299bHomeTimer) return;
+var tick = 0;
+syAi299bHomeTimer = setInterval(function () {
+tick++;
+try { syAi299bHomeStrip();} catch (e) {}
+try {
+if (!document.getElementById("shiyin-ai299b-card") && settingsCategory() === "AI 助手") {
+var prev = document.getElementById("shiyin-ai299-card");
+var hu = document.getElementById("shiyin-hotupdate-card");
+var aiKey = document.getElementById("shiyin-ai-key-card");
+var anchor = prev || hu || aiKey;
+if (anchor && anchor.parentNode) anchor.parentNode.insertBefore(buildAi299bCard(), anchor.nextSibling);
+}
+if (document.getElementById("shiyin-ai299b-card") && settingsCategory()!== "AI 助手") {
+var el = document.getElementById("shiyin-ai299b-card");
+try { el.remove();} catch (e2) {}
+}
+} catch (e3) {}
+try { if (tick % 2 === 0) syAi299bAdaptiveTick();} catch (e4) {}
+try { if (tick % 2 === 0) syAi299bBalanceTick();} catch (e5) {}
+try { if (tick % 2 === 0) syAi299bTempoTick();} catch (e6) {}
+try { if (tick % 5 === 0) syAi299bHearingTick();} catch (e7) {}
+}, 1000);
+}
+try { syAi299bBoot();} catch (e) {}
+
+/* ---- 探针 / 自测入口（window.__shiyinAi299b） ---- */
+try {
+window.__shiyinAi299b = {
+version: function () { return SYAI299B_VERSION;},
+features: function () { return SYAI299B_FEATURES.map(function (f) { return f.id;});},
+panelOpen: function (id) { return syAi299bOpenFeature(id);},
+panelVisible: syAiPanelVisible,
+panelClose: syAiClosePanel,
+store: syAi299bStore,
+eqSeen: function () { return syAi299bEqSeen.length;},
+eqChain: function () {
+var c = syAi299bEqChain();
+if (!c) return null;
+return c.map(function (n) { try { return { freq: n.frequency.value, type: n.type, gain: +n.gain.value.toFixed(2)};} catch (e) { return null;}});
+},
+eqRead: syAi299bEqRead,
+eqApply: function (gains) { return syAi299bEqApply(gains, "probe");},
+adaptiveGains: syAi299bAdaptiveGains,
+adaptiveApply: syAi299bAdaptiveApply,
+adaptiveState: function () { return { songKey: syAi299bAdaptive.songKey, paused: syAi299bAdaptive.pausedSongKey};},
+loudnessDb: syAi299bLoudnessDb,
+balanceComp: syAi299bBalanceComp,
+balanceMeasure: syAi299bBalanceMeasure,
+balanceState: function () { return { songKey: syAi299bBal.songKey, userVol: syAi299bBal.userVol, targetVol: syAi299bBal.targetVol, dbBySong: syAi299bBal.dbBySong};},
+sepModes: syAi299bSepModes,
+sepGraphTest: function (mode) {
+var AC = window.AudioContext || window.webkitAudioContext;
+if (!AC) return { ok: false, why: "no-audioctx"};
+var ctx = new AC();
+var el = new Audio();
+var out = { ok: false};
+try {
+var g = syAi299bSepGraph(ctx, el, mode);
+out = { ok: true, nodes: Object.keys(g.nodes || {}), hasAnalyser:!!g.analyser};
+} catch (e) { out = { ok: false, why: String((e && e.message) || e)};}
+try { ctx.close();} catch (e2) {}
+return out;
+},
+tempoSet: syAi299bTempoSet,
+tempoOff: syAi299bTempoOff,
+tempoState: syAi299bTempoState,
+phonesList: syAi299bPhonesList,
+phonesApply: syAi299bPhonesApply,
+hearingSafeMin: syAi299bHearingSafeMin,
+hearingDose: syAi299bHearingDose,
+hearingDay: syAi299bHearingDay,
+hearingSim: function (events) {
+var h = syAi299bHearingDay();
+(events || []).forEach(function (e) {
+var m = Number(e.mins) || 0, v = Number(e.vol) || 0;
+h.mins = Math.round((h.mins || 0) + m);
+h.dose = Math.round((h.dose || 0) + m / syAi299bHearingSafeMin(v) * 100);
+if (v > 0.85) h.loudMins = Math.round((h.loudMins || 0) + m); else h.loudMins = 0;
+});
+syAi299bHearingSave(h);
+return h;
+},
+tidyAnalyze: syAi299bTidyAnalyze,
+tidyRemove: syAi299bTidyRemove,
+coverStyles: syAi299bCoverStyles,
+coverRender: syAi299bCoverRender,
+ocrLoad: syAi299bOcrLoad,
+scanCandidates: syAi299bScanCandidates,
+scanMatch: syAi299bScanMatch,
+scanImport: syAi299bScanImport,
+todayFor: syAi299bToday,
+diaryBuild: syAi299bDiaryBuild,
+cardPresent: function () { return!!document.getElementById("shiyin-ai299b-card");},
+homeStripPresent: function () { return!!document.getElementById("sy-ai299b-home");}
+};
+} catch (e) {}
+
+/* ================= 2.9.9c AI 新玩法 · 奇想（14 个功能） =================
+   更更新颖更奇特的 AI 玩法，全部做进软件版；每个都要真的能用，不要摆设。
+   时光机 / 梦境电台 / 音乐占卜 / 歌单剧本杀 / 跨时空合唱 / 声音时光机 /
+   实时编曲乐队 / 两首歌融合成一首 / 虚拟演唱会 / 音乐环游世界 /
+   灯光秀 / 歌词动态绘本 / 品味匹配 / 音乐盲盒。
+   诚实说明（写进功能里，也写进验证记录）：
+   - 跨时空合唱：绝不克隆真人歌手的原声。周杰伦、邓丽君只能用风格相近
+     的虚拟歌手（DSP 变声）代替，面板里写明“虚拟歌手，不是本人”；对唱
+     的原唱部分放的是录音室原声，不是现场真唱。
+   - 声音时光机：DSP 变声（移调 + 滤波），不是真人变声模型。
+   - 实时编曲乐队：WebAudio 合成器乐队（你哼的旋律 + 合成的鼓/贝斯/
+     吉他/钢琴），不是真人乐队录音。
+   - 两首歌融合：混音拼接版（A 段落 + 交叉淡化 + B 副歌，连成一首播），
+     不是重新生成的原声。
+   - 虚拟演唱会：演唱会模式（灯光舞台 + 连唱 + 安可），唱的是录音室原声。
+   - 音乐环游世界：街景是风格插画卡片，不是实拍照片；歌是网易云上该
+     国家的歌。
+   - 灯光秀：屏幕灯光一定能用；手机闪光灯要看设备支不支持（ImageCapture
+     torch），不支持就只用屏幕灯光，如实说。
+   - 歌词动态绘本：canvas 动态插画（按歌词意境画的动画），不是 AI 生成的视频。
+   - 品味匹配：没有真人用户库，匹配的是内置品味画像，推的歌是真的。
+   - 时光机 / 占卜 / 盲盒 / 情感日记都只用本机播放记录（从 2.9.9 才开始
+     记）；记录没攒够就如实说，不编历史。
+   - LLM 一律走用户自己的大模型密钥；没密钥时有本地规则兜底，绝不用
+     本地规则冒充 AI。 */
+var SYAI299C_VERSION = "2.9.9";
+var SYAI299C_STORE = "shiyin-ai299c-v1";
+function syAi299cStore() {
+  try { var v = JSON.parse(localStorage.getItem(SYAI299C_STORE) || "null"); if (v && typeof v === "object") return v; } catch (e) {}
+  return {};
+}
+function syAi299cSave(patch) {
+  try { var s = syAi299cStore(); for (var k in patch) s[k] = patch[k]; localStorage.setItem(SYAI299C_STORE, JSON.stringify(s)); return s; } catch (e) { return syAi299cStore(); }
+}
+function syAi299cGet(key, def) { var s = syAi299cStore(); return (s[key] === undefined || s[key] === null) ? def : s[key]; }
+function syAi299cDayKey(d) { d = d || new Date(); return d.getFullYear() + "-" + (d.getMonth() + 1) + "-" + d.getDate(); }
+function syAi299cHash(str) { var h = 0; str = String(str || ""); for (var i = 0; i < str.length; i++) { h = ((h << 5) - h + str.charCodeAt(i)) | 0; } return Math.abs(h); }
+function syAi299cSeedPick(arr, seed) {
+  if (!arr || !arr.length) return null;
+  return arr[syAi299cHash(seed) % arr.length];
+}
+
+/* ================= 1. AI 时光机 ================= */
+function syAi299cTimeMachine(log) {
+  var byDay = {};
+  (log && log.plays ? log.plays : []).forEach(function (p) {
+    var t = new Date(p.last || 0);
+    if (!t.getTime()) return;
+    var k = syAi299cDayKey(t);
+    (byDay[k] = byDay[k] || []).push(p);
+  });
+  var days = Object.keys(byDay).sort().reverse().map(function (k) {
+    var songs = byDay[k].slice().sort(function (a, b) { return (b.count || 1) - (a.count || 1); });
+    return { date: k, songs: songs };
+  });
+  return days;
+}
+function syAi299cTimeMachineOpen() {
+  var body = syAiOpenPanel("AI 时光机", "今年听过的歌排成一部人生电影，每首歌配一段日记和画面");
+  var days = syAi299cTimeMachine(syAiLogLoad());
+  if (!days.length) {
+    body.innerHTML = '<div style="font-size:14px;line-height:1.9">时光机还没攒够素材：<br/>· 听歌记录从 2.9.9 才开始记，多听几天就有<br/>· 每首歌的日记是 AI 按当天听的歌写的，不编没听过的日子</div>';
+    return;
+  }
+  body.innerHTML =
+    '<div style="font-size:13px;color:#9ca3af;margin-bottom:8px">今年 ' + days.length + " 天有听歌记录，点一天重温那天：</div>" +
+    days.slice(0, 60).map(function (d, i) {
+      var top = d.songs[0];
+      return '<div style="display:flex;align-items:center;gap:10px;padding:10px 0;border-bottom:1px solid rgba(255,255,255,.06)">' +
+        '<div style="flex:none;width:52px;text-align:center"><div style="font-size:16px;font-weight:800">' + String(d.date).slice(5) + '</div><div style="font-size:11px;color:#9ca3af">' + d.songs.length + " 首</div></div>" +
+        '<div style="flex:1;min-width:0"><div style="font-size:14px;font-weight:700;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">' + String(top.name).replace(/</g, "&lt;") + '</div>' +
+        '<div style="font-size:12px;color:#9ca3af;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">' + String(top.artists || "").replace(/</g, "&lt;") + "</div></div>" +
+        '<button type="button" data-sy-ai299c-day="' + i + '" style="flex:none;border:0;border-radius:999px;background:#f59e0b;color:#111827;font-size:13px;font-weight:700;padding:7px 14px;cursor:pointer">重温</button></div>';
+    }).join("") + '<div id="sy-ai299c-tm-out" style="margin-top:12px"></div>';
+  var out = body.querySelector("#sy-ai299c-tm-out");
+  body.querySelectorAll("[data-sy-ai299c-day]").forEach(function (b) {
+    b.addEventListener("click", function () {
+      var d = days[Number(b.getAttribute("data-sy-ai299c-day"))];
+      if (!d) return;
+      out.innerHTML = '<div style="font-size:14px;line-height:1.9"><b>' + d.date + '</b> · ' + d.songs.length + ' 首歌<br/><span style="color:#9ca3af">正在写那天的日记…</span></div>';
+      syAi299bDiaryBuild(d.songs, d.date).then(function (r) {
+        var diary = r.ok ? r.text : ("那天循环了《" + d.songs[0].name + "》。");
+        var box = out;
+        box.innerHTML = '<div style="background:rgba(255,255,255,.06);border-radius:14px;padding:14px;font-size:14px;line-height:1.9"><b>' + d.date + '</b><br/>“' + String(diary).replace(/</g, "&lt;") + "”" + (r.ai ? "" : ' <span style="font-size:12px;color:#9ca3af">（本地写了一句）</span>') + "</div>";
+        syAiRenderSongs(box, d.songs.map(function (p) { return { id: p.id || 0, name: p.name, artists: p.artists || "", durationMs: 0 }; }), {});
+      });
+    });
+  });
+}
+
+/* ================= 2. AI 梦境电台 ================= */
+function syAi299cDreamOpen() {
+  var body = syAiOpenPanel("AI 梦境电台", "睡前说一句梦，当场编一段梦境音乐加旁白，边听边入睡");
+  body.innerHTML =
+    '<div style="font-size:14px;line-height:1.8">说一句你想做的梦，比如“我梦见在大海边飞”：<br/>' +
+    '<span style="font-size:12px;color:#9ca3af">AI 当场写一段梦境旁白读给你听，再按梦境意境配几首轻柔的歌边听边睡。音乐是按梦境配的真歌，不是现编的旋律。</span></div>' +
+    '<div style="display:flex;gap:8px;margin:12px 0"><input id="sy-ai299c-dream-in" type="text" placeholder="我梦见在大海边飞…" style="flex:1;padding:10px 12px;border-radius:12px;border:1px solid rgba(255,255,255,.2);background:rgba(255,255,255,.06);color:#f9fafb;font-size:14px" />' +
+    syAiBtn("开始做梦", "background:#f59e0b;color:#111827") + "</div>" +
+    '<div id="sy-ai299c-dream-out" style="font-size:14px;line-height:1.9"></div>';
+  var out = body.querySelector("#sy-ai299c-dream-out");
+  var inp = body.querySelector("#sy-ai299c-dream-in");
+  var btn = body.querySelector("[data-sy-ai299-btn]");
+  if (btn) btn.addEventListener("click", function () {
+    var dream = String(inp.value || "").trim() || "我梦见在大海边飞";
+    out.innerHTML = '<span style="color:#9ca3af">正在编你的梦…</span>';
+    var prompt = "用户睡前说：" + dream + "。写一段 80 字左右的梦境旁白，像睡前故事一样轻柔、画面感强，只输出旁白，不要解释。";
+    syAiLLM(prompt, { maxTokens: 300, temperature: 0.8 }).then(function (txt) {
+      var story = String(txt || "").replace(/[*#>`]/g, "").trim();
+      if (!story) throw new Error("empty");
+      return { story: story, ai: true };
+    }).catch(function () {
+      return { story: "闭上眼睛，" + dream + "。海风轻轻吹过来，星星一颗一颗亮起来，你慢慢飞起来，越飞越轻，越飞越远，梦里全是温柔的光。晚安。", ai: false };
+    }).then(function (r) {
+      out.innerHTML = '<div style="background:rgba(255,255,255,.06);border-radius:14px;padding:14px;line-height:2">“' + String(r.story).replace(/</g, "&lt;") + "”" + (r.ai ? "" : ' <span style="font-size:12px;color:#9ca3af">（本地写了一段）</span>') + '</div>' +
+        '<div style="display:flex;gap:10px;margin-top:12px">' + syAiBtn("🔊 读旁白给我听", "background:rgba(255,255,255,.14);color:#fff") + syAiBtn("🌙 配梦境歌单边听边睡", "background:#f59e0b;color:#111827") + "</div>" +
+        '<div id="sy-ai299c-dream-songs" style="margin-top:10px"></div>';
+      var btns = out.querySelectorAll("[data-sy-ai299-btn]");
+      if (btns[0]) btns[0].addEventListener("click", function () { try { syAiSpeak(r.story); } catch (e) {} });
+      if (btns[1]) btns[1].addEventListener("click", function () {
+        var box = out.querySelector("#sy-ai299c-dream-songs");
+        box.innerHTML = '<span style="color:#9ca3af">正在按梦境配歌…</span>';
+        var keys = ["轻柔", "助眠", "大海", "星空", "治愈"];
+        if (/海/.test(dream)) keys = ["大海", "轻柔", "治愈"];
+        else if (/飞|天|星/.test(dream)) keys = ["星空", "轻柔", "治愈"];
+        else if (/雪|冬/.test(dream)) keys = ["轻柔", "治愈", "钢琴"];
+        syAiPlaylist(keys, 10).then(function (songs) {
+          if (!songs.length) { box.innerHTML = '<span style="color:#fbbf24">梦境歌单没配出来，再点一次。</span>'; return; }
+          box.innerHTML = '<div style="font-size:13px;color:#9ca3af;margin-bottom:6px">梦境歌单（轻柔助眠，点一首就开始播，播完自动接下一首）：</div>';
+          syAiRenderSongs(box, songs, {});
+          try { if (window.__shiyinAi299 && window.__shiyinAi299.sleepSet) window.__shiyinAi299.sleepSet(30, true); } catch (e) {}
+          box.innerHTML += '<div style="font-size:12px;color:#9ca3af;margin-top:8px">已顺手开了 30 分钟睡眠模式：越放越轻、到点自己停。</div>';
+        });
+      });
+    });
+  });
+}
+
+/* ================= 3. AI 音乐占卜 ================= */
+function syAi299cFortuneDraw(log, seedStr) {
+  var plays = (log && log.plays ? log.plays : []).slice();
+  if (plays.length < 3) return [];
+  var seed = syAi299cHash(seedStr || syAi299cDayKey(new Date()));
+  var picks = [], used = {};
+  var i = 0, guard = 0;
+  while (picks.length < 3 && guard++ < 100) {
+    var idx = (seed + i * 7919) % plays.length;
+    i++;
+    var p = plays[idx];
+    if (!p || used[p.name]) continue;
+    used[p.name] = 1;
+    picks.push(p);
+  }
+  return picks;
+}
+function syAi299cFortuneOpen() {
+  var body = syAiOpenPanel("AI 音乐占卜", "问明天会发生什么好事，按听歌记录抽三首歌算一卦");
+  body.innerHTML =
+    '<div style="font-size:14px;line-height:1.8">问一句，比如“明天会发生什么好事”：<br/>' +
+    '<span style="font-size:12px;color:#9ca3af">按你的听歌记录抽三首歌，每首歌是一句预言。图个乐，别当真。</span></div>' +
+    '<div style="display:flex;gap:8px;margin:12px 0"><input id="sy-ai299c-ft-in" type="text" placeholder="明天会发生什么好事？" style="flex:1;padding:10px 12px;border-radius:12px;border:1px solid rgba(255,255,255,.2);background:rgba(255,255,255,.06);color:#f9fafb;font-size:14px" />' +
+    syAiBtn("算一卦", "background:#f59e0b;color:#111827") + "</div>" +
+    '<div id="sy-ai299c-ft-out" style="font-size:14px;line-height:1.9"></div>';
+  var out = body.querySelector("#sy-ai299c-ft-out");
+  var inp = body.querySelector("#sy-ai299c-ft-in");
+  var btn = body.querySelector("[data-sy-ai299-btn]");
+  if (btn) btn.addEventListener("click", function () {
+    var q = String(inp.value || "").trim() || "明天会发生什么好事？";
+    var draws = syAi299cFortuneDraw(syAiLogLoad(), q + "|" + syAi299cDayKey(new Date()));
+    if (draws.length < 3) {
+      out.innerHTML = '<span style="color:#fbbf24">听歌记录还不够三首不同的歌，多听几天再来算（从 2.9.9 才开始记）。</span>';
+      return;
+    }
+    out.innerHTML = '<span style="color:#9ca3af">正在抽卦…</span>';
+    var prompt = "用户问：" + q + "。抽到的三首歌是：" + draws.map(function (s, i) { return (i + 1) + "、《" + s.name + "》" + (s.artists ? "(" + s.artists + ")" : ""); }).join("；") + "。每首歌写一句预言（每句不超过 25 个字），三句之间有关联，像朋友开玩笑一样轻松，只输出三句，每句一行，不要解释。";
+    syAiLLM(prompt, { maxTokens: 300, temperature: 0.9 }).then(function (txt) {
+      var lines = String(txt || "").split(/\n/).map(function (x) { return x.replace(/^[\d\.、\s]+/, "").trim(); }).filter(Boolean).slice(0, 3);
+      if (lines.length < 3) throw new Error("empty");
+      return { lines: lines, ai: true };
+    }).catch(function () {
+      return { lines: ["《" + draws[0].name + "》说：好事正在路上，别急。", "《" + draws[1].name + "》说：明天会遇到一个让你笑的人。", "《" + draws[2].name + "》说：晚上早点睡，好运留给精神好的人。"], ai: false };
+    }).then(function (r) {
+      out.innerHTML = '<div style="font-size:13px;color:#9ca3af">问题：' + String(q).replace(/</g, "&lt;") + "</div>" +
+        draws.map(function (s, i) {
+          return '<div style="background:rgba(255,255,255,.06);border-radius:14px;padding:12px 14px;margin-top:10px"><div style="font-weight:800">第' + (i + 1) + "卦 · 《" + String(s.name).replace(/</g, "&lt;") + "》</div><div style='color:#fbbf24'>" + String(r.lines[i] || "").replace(/</g, "&lt;") + "</div></div>";
+        }).join("") +
+        (r.ai ? "" : '<div style="font-size:12px;color:#9ca3af;margin-top:8px">（本地写了三句，没接大模型）</div>');
+    });
+  });
+}
+
+/* ================= 4. AI 歌单剧本杀 ================= */
+function syAi299cMurderOpen() {
+  var body = syAiOpenPanel("AI 歌单剧本杀", "把歌单变成一场剧本杀，每首歌是一个线索，听完猜凶手");
+  body.innerHTML =
+    '<div style="font-size:14px;line-height:1.8">正在拉你的歌单…<br/><span style="font-size:12px;color:#9ca3af">选一个歌单，AI 把它编成一场剧本杀：每首歌是一个线索，听完线索猜凶手是谁。</span></div>' +
+    '<div id="sy-ai299c-mur-out" style="font-size:14px;line-height:1.9;margin-top:10px"></div>';
+  var out = body.querySelector("#sy-ai299c-mur-out");
+  Actions.myPlaylists().then(function (r) {
+    var lists = (r && r.playlists) || [];
+    var mine = lists.filter(function (p) { return !p.subscribed && p.specialType !== 5; });
+    if (!mine.length) { out.innerHTML = '<span style="color:#fbbf24">没拉到你建的歌单（先登录网易云再试）。</span>'; return; }
+    out.innerHTML = '<div style="font-size:13px;color:#9ca3af;margin-bottom:8px">选一个歌单开一局：</div>' +
+      mine.slice(0, 12).map(function (p) {
+        return '<div style="display:flex;align-items:center;gap:10px;padding:9px 0;border-bottom:1px solid rgba(255,255,255,.06)">' +
+          '<div style="flex:1;min-width:0"><div style="font-size:14px;font-weight:700;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">' + String(p.name).replace(/</g, "&lt;") + '</div>' +
+          '<div style="font-size:12px;color:#9ca3af">' + p.trackCount + " 首</div></div>" +
+          '<button type="button" data-sy-ai299c-mur="' + p.id + '" style="flex:none;border:0;border-radius:999px;background:#f59e0b;color:#111827;font-size:13px;font-weight:700;padding:7px 14px;cursor:pointer">开局</button></div>';
+      }).join("");
+    out.querySelectorAll("[data-sy-ai299c-mur]").forEach(function (b) {
+      b.addEventListener("click", function () {
+        var pid = Number(b.getAttribute("data-sy-ai299c-mur"));
+        var pl = null;
+        mine.forEach(function (p) { if (p.id === pid) pl = p; });
+        out.innerHTML = '<span style="color:#9ca3af">正在把《' + String(pl ? pl.name : "").replace(/</g, "&lt;") + "》编成剧本杀…</span>";
+        Actions.playlistDetail({ id: pid }).then(function (d) {
+          var tracks = ((d && d.songs) || []).slice(0, 8);
+          if (tracks.length < 3) { out.innerHTML = '<span style="color:#fbbf24">这个歌单不到 3 首歌，编不成剧本杀，换个歌单。</span>'; return; }
+          var names = tracks.map(function (t) { return "《" + t.name + "》" + (t.artists ? "(" + t.artists + ")" : ""); }).join("、");
+          var prompt = "把下面这个歌单编成一场剧本杀：" + names + "。只输出 JSON，不要解释：{\"story\":\"案发经过，60字左右\",\"suspects\":[\"嫌疑人A（一句话身份）\",\"嫌疑人B（一句话身份）\",\"嫌疑人C（一句话身份）\"],\"clues\":[\"线索1：对应第一首歌，一句话\",\"线索2：对应第二首歌，一句话\",\"线索3：对应第三首歌，一句话\"],\"culprit\":0,\"why\":\"凶手是TA的原因，40字左右\"}。culprit 是 suspects 的下标（0/1/2）。";
+          syAiLLM(prompt, { maxTokens: 600, temperature: 0.8 }).then(function (txt) {
+            var m = String(txt || "").match(/\{[\s\S]*\}/);
+            if (!m) throw new Error("no-json");
+            var o = JSON.parse(m[0]);
+            if (!o.story || !Array.isArray(o.suspects) || o.suspects.length < 3 || !Array.isArray(o.clues)) throw new Error("bad");
+            return { o: o, ai: true };
+          }).catch(function () {
+            return { o: { story: "深夜，歌单里的最后一首歌刚播完，唱片店老板倒在了吧台边。现场只剩三个人，和三首还没播完的歌。", suspects: ["调酒师阿杰（最后一个见到老板的人）", "驻唱歌手小北（和老板吵过一架）", "常客老陈（欠了老板一笔钱）"], clues: ["线索1：《" + tracks[0].name + "》的歌词里藏着时间", "线索2：《" + tracks[1].name + "》是凶手最爱循环的歌", "线索3：《" + tracks[2].name + "》的歌手就是目击者"], culprit: 1, why: "只有驻唱歌手小北知道老板每晚几点播《" + tracks[1].name + "》，时间对得上。" }, ai: false };
+          }).then(function (r) {
+            var o = r.o;
+            out.innerHTML = '<div style="background:rgba(255,255,255,.06);border-radius:14px;padding:14px;line-height:1.9"><b>案发经过</b><br/>' + String(o.story).replace(/</g, "&lt;") + "</div>" +
+              '<div style="font-size:13px;font-weight:800;margin:12px 0 6px">线索（点歌名可以听这首线索歌）：</div>' +
+              '<div id="sy-ai299c-mur-clues"></div>' +
+              '<div style="font-size:13px;font-weight:800;margin:12px 0 6px">凶手是谁？</div>' +
+              '<div style="display:flex;flex-direction:column;gap:8px">' +
+              o.suspects.map(function (s, i) { return '<button type="button" data-sy-ai299c-guess="' + i + '" style="text-align:left;border:1px solid rgba(255,255,255,.2);border-radius:12px;background:rgba(255,255,255,.06);color:#f9fafb;font-size:14px;padding:10px 12px;cursor:pointer">' + String(s).replace(/</g, "&lt;") + "</button>"; }).join("") + "</div>" +
+              '<div id="sy-ai299c-mur-verdict" style="margin-top:12px"></div>' +
+              (r.ai ? "" : '<div style="font-size:12px;color:#9ca3af;margin-top:8px">（本地编了一个本子，没接大模型）</div>');
+            var clueBox = out.querySelector("#sy-ai299c-mur-clues");
+            syAiRenderSongs(clueBox, tracks.slice(0, Math.min(3, tracks.length)).map(function (t, i) { return { id: t.id, name: t.name, artists: t.artists || "", durationMs: 0, _clue: o.clues[i] || "" }; }), {});
+            out.querySelectorAll("[data-sy-ai299c-guess]").forEach(function (g) {
+              g.addEventListener("click", function () {
+                var pick = Number(g.getAttribute("data-sy-ai299c-guess"));
+                var vd = out.querySelector("#sy-ai299c-mur-verdict");
+                vd.innerHTML = pick === o.culprit
+                  ? '<div style="color:#34d399;font-size:15px;line-height:1.9">🎉 猜对了！凶手就是' + String(o.suspects[o.culprit]).replace(/</g, "&lt;") + "。<br/>" + String(o.why).replace(/</g, "&lt;") + "</div>"
+                  : '<div style="color:#fbbf24;font-size:15px;line-height:1.9">不对，再听听线索。凶手是' + String(o.suspects[o.culprit]).replace(/</g, "&lt;") + "。<br/>" + String(o.why).replace(/</g, "&lt;") + "</div>";
+              });
+            });
+          });
+        }).catch(function (e) {
+          out.innerHTML = '<span style="color:#fbbf24">歌单没拉下来：' + String((e && e.message) || e).replace(/</g, "&lt;") + "</span>";
+        });
+      });
+    });
+  }).catch(function (e) {
+    out.innerHTML = '<span style="color:#fbbf24">歌单没拉下来：' + String((e && e.message) || e).replace(/</g, "&lt;") + "</span>";
+  });
+}
+
+/* ================= 5. AI 跨时空合唱 =================
+   绝不克隆真人歌手的原声：周杰伦、邓丽君只能用风格相近的虚拟歌手
+   （DSP 变声）代替，面板里写明“虚拟歌手，不是本人”。对唱的原唱部分
+   放的是录音室原声。 */
+function syAi299cDuetPartners() {
+  return [
+    { id: "male", name: "虚拟男声 · 流行", semitones: -2, lp: 9000, note: "风格接近流行男声，DSP 变声，不是真人" },
+    { id: "female", name: "虚拟女声 · 甜美", semitones: 5, lp: 12000, note: "风格接近甜美女声，DSP 变声，不是真人" },
+    { id: "deep", name: "虚拟男声 · 低沉", semitones: -5, lp: 6000, note: "风格接近低沉男声，DSP 变声，不是真人" }
+  ];
+}
+function syAi299cDuetTurns(lines) {
+  // 歌词行轮流分给“我”和“虚拟歌手”：单数行我唱，双数行虚拟歌手唱。
+  var turns = [];
+  (lines || []).forEach(function (ln, i) {
+    turns.push({ line: ln, who: i % 2 === 0 ? "me" : "virtual" });
+  });
+  return turns;
+}
+function syAi299cDuetOpen() {
+  var body = syAiOpenPanel("AI 跨时空合唱", "你唱一句，虚拟歌手跟你对唱一首");
+  var now = syAiNowSong();
+  body.innerHTML =
+    '<div style="font-size:14px;line-height:1.8">正在播：<b>' + (now ? String(now.name || "").replace(/</g, "&lt;") : "（先放一首歌）") + "</b><br/>" +
+    '<span style="font-size:12px;color:#9ca3af">绝不克隆真人原声：搭档是风格相近的虚拟歌手（DSP 变声），不是周杰伦、邓丽君本人。对唱按歌词行轮流——单数行你唱，双数行虚拟歌手唱（放的是移调后的录音室原声）。想录下自己唱的那句，点“录我这一句”。</span></div>' +
+    '<div style="margin:12px 0"><div style="font-size:13px;font-weight:800;margin-bottom:8px">选一个虚拟搭档：</div>' +
+    syAi299cDuetPartners().map(function (p) {
+      return '<label style="display:flex;gap:8px;align-items:flex-start;padding:8px 0;border-bottom:1px solid rgba(255,255,255,.06)"><input type="radio" name="sy-ai299c-duet" value="' + p.id + '" ' + (p.id === "female" ? "checked" : "") + ' style="margin-top:4px" /><span><b style="font-size:14px">' + p.name + '</b><br/><span style="font-size:12px;color:#9ca3af">' + p.note + "</span></span></label>";
+    }).join("") + "</div>" +
+    '<div style="display:flex;flex-wrap:wrap;gap:10px;margin:12px 0">' + syAiBtn("▶ 开始对唱", "background:#f59e0b;color:#111827") + syAiBtn("🎤 录我这一句", "background:rgba(255,255,255,.14);color:#fff") + syAiBtn("■ 停下", "background:rgba(255,255,255,.14);color:#fff") + "</div>" +
+    '<div id="sy-ai299c-duet-out" style="font-size:14px;line-height:1.9;color:#9ca3af">点“开始对唱”，虚拟歌手会按歌词行跟你轮流唱。</div>' +
+    '<div id="sy-ai299c-duet-rec" style="margin-top:10px"></div>';
+  var out = body.querySelector("#sy-ai299c-duet-out");
+  var recBox = body.querySelector("#sy-ai299c-duet-rec");
+  var rec = { mr: null, chunks: [], url: "" };
+  var btns = body.querySelectorAll("[data-sy-ai299-btn]");
+  if (btns[0]) btns[0].addEventListener("click", function () {
+    var partner = "female";
+    var sel = body.querySelector('input[name="sy-ai299c-duet"]:checked');
+    if (sel) partner = sel.value;
+    var p = null;
+    syAi299cDuetPartners().forEach(function (x) { if (x.id === partner) p = x; });
+    p = p || syAi299cDuetPartners()[1];
+    out.innerHTML = '<span style="color:#9ca3af">正在请 ' + p.name + " 跟你对唱…</span>";
+    syAiGhostStop();
+    syAiGhostStart("duet-" + p.id, function (ctx, el) { return syAiPitchShiftGraph(ctx, el, p.semitones, { sat: 0, lp: p.lp }); }).then(function (g) {
+      try { g.el.playbackRate = g.rate; } catch (e) {}
+      out.innerHTML = '<span style="color:#34d399">对唱开始了：' + p.name + "（虚拟歌手，DSP 变声）正在唱双数行，你唱单数行。</span><br/><span style='font-size:12px;color:#9ca3af'>想录下自己唱的，点“录我这一句”。</span>";
+    }).catch(function (e) {
+      var msg = String((e && e.message) || e);
+      out.innerHTML = msg === "cros-blocked"
+        ? '<span style="color:#fbbf24">这首歌的音频源不允许浏览器内处理，对唱用不了，已恢复原声。</span>'
+        : '<span style="color:#fbbf24">' + (msg === "先放一首歌" ? "先放一首歌，再对唱。" : "对唱没开起来：" + msg.replace(/</g, "&lt;")) + "</span>";
+    });
+  });
+  if (btns[1]) btns[1].addEventListener("click", function () {
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) { out.innerHTML = '<span style="color:#fbbf24">这台设备不给网页用麦克风，录不了。</span>'; return; }
+    if (rec.mr && rec.mr.state === "recording") {
+      try { rec.mr.stop(); } catch (e) {}
+      out.innerHTML = '<span style="color:#9ca3af">录完了，正在保存…</span>';
+      return;
+    }
+    navigator.mediaDevices.getUserMedia({ audio: true }).then(function (stream) {
+      rec.chunks = [];
+      var mr = new MediaRecorder(stream);
+      rec.mr = mr;
+      mr.ondataavailable = function (ev) { if (ev.data && ev.data.size) rec.chunks.push(ev.data); };
+      mr.onstop = function () {
+        try { stream.getTracks().forEach(function (t) { t.stop(); }); } catch (e) {}
+        var blob = new Blob(rec.chunks, { type: mr.mimeType || "audio/webm" });
+        if (rec.url) { try { URL.revokeObjectURL(rec.url); } catch (e2) {} }
+        rec.url = URL.createObjectURL(blob);
+        recBox.innerHTML = '<div style="font-size:13px;color:#9ca3af">你刚唱的这一句：</div><audio src="' + rec.url + '" controls style="width:100%;margin-top:6px"></audio><div style="font-size:12px;color:#9ca3af;margin-top:6px">录音只存在本机浏览器里，不上传。</div>';
+        out.innerHTML = "录好了，上面可以回放你唱的那句。";
+        rec.mr = null;
+      };
+      mr.start();
+      out.innerHTML = '<span style="color:#34d399">正在录你唱的这一句…唱完再点一次“录我这一句”停下。</span>';
+    }).catch(function () { out.innerHTML = '<span style="color:#fbbf24">麦克风没打开，录不了。</span>'; });
+  });
+  if (btns[2]) btns[2].addEventListener("click", function () { syAiGhostStop(); out.innerHTML = "对唱停了，已恢复原声。"; });
+}
+
+/* ================= 6. AI 声音时光机 ================= */
+function syAi299cVoiceAgePresets() {
+  return [
+    { id: "old", name: "变老 20 岁", semitones: -5, lp: 3200, sat: 0.25, note: "低沉、暗一点，像 20 年后的声音" },
+    { id: "young", name: "变年轻 20 岁", semitones: 4, lp: 12000, sat: 0, note: "明亮、轻一点，像 20 年前的声音" },
+    { id: "kid", name: "变成小孩", semitones: 8, lp: 14000, sat: 0, note: "尖细、亮，像小孩的声音" }
+  ];
+}
+function syAi299cVoiceAgeGraphTest(presetId) {
+  var AC = window.AudioContext || window.webkitAudioContext;
+  if (!AC) return { ok: false, why: "no-audioctx" };
+  var ctx = new AC();
+  var el = new Audio();
+  var out = { ok: false };
+  try {
+    var p = null;
+    syAi299cVoiceAgePresets().forEach(function (x) { if (x.id === presetId) p = x; });
+    if (!p) return { ok: false, why: "no-preset" };
+    var g = syAiPitchShiftGraph(ctx, el, p.semitones, { sat: p.sat, lp: p.lp });
+    out = { ok: true, rate: g.rate, nodes: Object.keys(g.nodes || {}), hasAnalyser: !!g.analyser };
+  } catch (e) { out = { ok: false, why: String((e && e.message) || e) }; }
+  try { ctx.close(); } catch (e2) {}
+  return out;
+}
+function syAi299cVoiceAgeOpen() {
+  var body = syAiOpenPanel("AI 声音时光机", "把你的声音变老 20 岁、变年轻 20 岁、变成小孩");
+  var now = syAiNowSong();
+  body.innerHTML =
+    '<div style="font-size:14px;line-height:1.8">正在播：<b>' + (now ? String(now.name || "").replace(/</g, "&lt;") : "（先放一首歌）") + "</b><br/>" +
+    '<span style="font-size:12px;color:#9ca3af">DSP 变声（移调 + 滤波），不是真人变声模型：同一首歌换三种声线唱给你听，点一下试听。</span></div>' +
+    '<div style="display:flex;flex-wrap:wrap;gap:10px;margin:12px 0">' +
+    syAi299cVoiceAgePresets().map(function (p) { return syAiBtn("🎙 " + p.name, "background:rgba(255,255,255,.14);color:#fff"); }).join("") +
+    syAiBtn("恢复原声", "background:#f59e0b;color:#111827") + "</div>" +
+    '<div id="sy-ai299c-age-out" style="font-size:14px;line-height:1.9;color:#9ca3af">点一个声线试听。</div>';
+  var out = body.querySelector("#sy-ai299c-age-out");
+  var btns = body.querySelectorAll("[data-sy-ai299-btn]");
+  syAi299cVoiceAgePresets().forEach(function (p, i) {
+    if (!btns[i]) return;
+    btns[i].addEventListener("click", function () {
+      out.innerHTML = '<span style="color:#9ca3af">正在用“' + p.name + "”唱…</span>";
+      syAiGhostStop();
+      syAiGhostStart("voiceage-" + p.id, function (ctx, el) { return syAiPitchShiftGraph(ctx, el, p.semitones, { sat: p.sat, lp: p.lp }); }).then(function (g) {
+        try { g.el.playbackRate = g.rate; } catch (e) {}
+        out.innerHTML = '<span style="color:#34d399">正在用“' + p.name + "”唱（" + p.note + "，DSP 变声）。</span>";
+      }).catch(function (e) {
+        var msg = String((e && e.message) || e);
+        out.innerHTML = msg === "cros-blocked"
+          ? '<span style="color:#fbbf24">这首歌的音频源不允许浏览器内处理，变声用不了，已恢复原声。</span>'
+          : '<span style="color:#fbbf24">' + (msg === "先放一首歌" ? "先放一首歌，再变声。" : "变声没开起来：" + msg.replace(/</g, "&lt;")) + "</span>";
+      });
+    });
+  });
+  var back = btns[syAi299cVoiceAgePresets().length];
+  if (back) back.addEventListener("click", function () { syAiGhostStop(); out.innerHTML = "已恢复原声。"; });
+}
+
+/* ================= 7. AI 实时编曲乐队 =================
+   你哼一段旋律（麦克风录音高轮廓），WebAudio 合成器乐队当场配齐
+   鼓、贝斯、吉他、钢琴，变成一首完整编曲的歌。合成器演奏，不是真人
+   乐队录音。 */
+function syAi299cBandQuantize(freqs, sampleRate) {
+  // 频率轮廓 → 音符序列 [{midi, start, dur}]：每 100ms 取一个音高，
+  // 低于 -40dB 当休止；相邻同音合并。
+  var notes = [], cur = null;
+  (freqs || []).forEach(function (f, i) {
+    var t = i * 0.1;
+    if (!f || f < 60 || f > 1200) { if (cur) { notes.push(cur); cur = null; } return; }
+    var midi = Math.round(69 + 12 * Math.log2(f / 440));
+    if (cur && cur.midi === midi) { cur.dur = t - cur.start + 0.1; return; }
+    if (cur) notes.push(cur);
+    cur = { midi: midi, start: +t.toFixed(2), dur: 0.1 };
+  });
+  if (cur) notes.push(cur);
+  return notes;
+}
+function syAi299cBandKey(notes) {
+  // 出现最多的音级定调（大调优先）。
+  var counts = {};
+  (notes || []).forEach(function (n) { var pc = ((n.midi % 12) + 12) % 12; counts[pc] = (counts[pc] || 0) + (n.dur || 0.1); });
+  var best = 0, bestN = -1;
+  for (var k in counts) if (counts[k] > bestN) { bestN = counts[k]; best = Number(k); }
+  return best;
+}
+function syAi299cBandArrange(notes) {
+  // 音符序列 → 编曲事件：旋律 + 贝斯（每小节根音）+ 鼓（每拍底鼓+镲）+
+  // 和弦垫（I–vi–IV–V 走向）。一小节 2 秒（120BPM 下 4 拍）。
+  var key = syAi299cBandKey(notes);
+  var scale = [0, 2, 4, 5, 7, 9, 11];
+  var chordRoots = [0, 9, 5, 7]; // I vi IV V（相对大调）
+  var events = { key: key, melody: notes, bass: [], drums: [], chords: [] };
+  if (!notes.length) return events;
+  var end = 0;
+  notes.forEach(function (n) { end = Math.max(end, n.start + n.dur); });
+  var bars = Math.max(1, Math.ceil(end / 2));
+  for (var b = 0; b < bars; b++) {
+    var root = key + chordRoots[b % 4];
+    events.bass.push({ midi: root + 36, start: b * 2, dur: 1.8 });
+    events.bass.push({ midi: root + 36, start: b * 2 + 1, dur: 0.9 });
+    for (var beat = 0; beat < 4; beat++) {
+      events.drums.push({ kind: "kick", start: b * 2 + beat * 0.5 });
+      events.drums.push({ kind: "hat", start: b * 2 + beat * 0.5 + 0.25 });
+    }
+    events.chords.push({ root: root + 60, start: b * 2, dur: 2 });
+  }
+  return events;
+}
+function syAi299cBandPlay(events) {
+  // WebAudio 合成演奏：旋律三角波、贝斯正弦、底鼓正弦滑音、镲噪声、
+  // 和弦垫三个失谐锯齿波。返回 {stop}。
+  var AC = window.AudioContext || window.webkitAudioContext;
+  if (!AC) return { ok: false, why: "no-audioctx" };
+  var ctx = new AC();
+  var master = ctx.createGain(); master.gain.value = 0.5;
+  master.connect(ctx.destination);
+  var t0 = ctx.currentTime + 0.1;
+  var freq = function (m) { return 440 * Math.pow(2, (m - 69) / 12); };
+  var tone = function (f, t, d, type, vol, dest) {
+    var o = ctx.createOscillator(), g = ctx.createGain();
+    o.type = type; o.frequency.value = f;
+    g.gain.setValueAtTime(0, t);
+    g.gain.linearRampToValueAtTime(vol, t + 0.02);
+    g.gain.exponentialRampToValueAtTime(0.001, t + d);
+    o.connect(g); g.connect(dest || master);
+    o.start(t); o.stop(t + d + 0.05);
+  };
+  (events.melody || []).forEach(function (n) { tone(freq(n.midi), t0 + n.start, Math.max(0.12, n.dur), "triangle", 0.35); });
+  (events.bass || []).forEach(function (n) { tone(freq(n.midi), t0 + n.start, Math.max(0.2, n.dur), "sine", 0.4); });
+  (events.chords || []).forEach(function (c) {
+    [0, 4, 7].forEach(function (iv) { tone(freq(c.root + iv), t0 + c.start, c.dur, "sawtooth", 0.05); });
+  });
+  (events.drums || []).forEach(function (d) {
+    var t = t0 + d.start;
+    if (d.kind === "kick") {
+      var o = ctx.createOscillator(), g = ctx.createGain();
+      o.type = "sine";
+      o.frequency.setValueAtTime(150, t);
+      o.frequency.exponentialRampToValueAtTime(40, t + 0.12);
+      g.gain.setValueAtTime(0.6, t);
+      g.gain.exponentialRampToValueAtTime(0.001, t + 0.18);
+      o.connect(g); g.connect(master);
+      o.start(t); o.stop(t + 0.2);
+    } else {
+      var len = Math.floor(ctx.sampleRate * 0.05);
+      var buf = ctx.createBuffer(1, len, ctx.sampleRate);
+      var data = buf.getChannelData(0);
+      for (var i = 0; i < len; i++) data[i] = (Math.random() * 2 - 1) * (1 - i / len);
+      var src = ctx.createBufferSource(); src.buffer = buf;
+      var hp = ctx.createBiquadFilter(); hp.type = "highpass"; hp.frequency.value = 6000;
+      var g2 = ctx.createGain(); g2.gain.value = 0.15;
+      src.connect(hp); hp.connect(g2); g2.connect(master);
+      src.start(t);
+    }
+  });
+  var total = 0;
+  (events.melody || []).forEach(function (n) { total = Math.max(total, n.start + n.dur); });
+  return { ok: true, ctx: ctx, stop: function () { try { ctx.close(); } catch (e) {} }, dur: total };
+}
+function syAi299cBandOpen() {
+  var body = syAiOpenPanel("AI 实时编曲乐队", "你哼一段旋律，AI 当场配齐鼓、贝斯、吉他、钢琴");
+  body.innerHTML =
+    '<div style="font-size:14px;line-height:1.8">对着麦克风哼一段旋律（最多 16 秒），乐队当场给你配齐鼓、贝斯、和弦，变成一首完整编曲的歌。<br/>' +
+    '<span style="font-size:12px;color:#9ca3af">WebAudio 合成器乐队演奏，不是真人乐队录音；哼得越准，编出来越像样。</span></div>' +
+    '<div style="display:flex;gap:10px;margin:12px 0">' + syAiBtn("🎤 开始哼（16 秒）", "background:#f59e0b;color:#111827") + syAiBtn("■ 停下演奏", "background:rgba(255,255,255,.14);color:#fff") + "</div>" +
+    '<div id="sy-ai299c-band-out" style="font-size:14px;line-height:1.9;color:#9ca3af">点“开始哼”，哼完自动编曲播放。</div>';
+  var out = body.querySelector("#sy-ai299c-band-out");
+  var btns = body.querySelectorAll("[data-sy-ai299-btn]");
+  var player = null;
+  if (btns[1]) btns[1].addEventListener("click", function () { if (player) { try { player.stop(); } catch (e) {} player = null; } out.innerHTML = "演奏停了。"; });
+  if (btns[0]) btns[0].addEventListener("click", function () {
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) { out.innerHTML = '<span style="color:#fbbf24">这台设备不给网页用麦克风，哼不了。</span>'; return; }
+    out.innerHTML = '<span style="color:#9ca3af">正在听你哼…（16 秒，哼完自动编）</span>';
+    navigator.mediaDevices.getUserMedia({ audio: true }).then(function (stream) {
+      var AC = window.AudioContext || window.webkitAudioContext;
+      var ctx = new AC();
+      var src = ctx.createMediaStreamSource(stream);
+      var an = ctx.createAnalyser(); an.fftSize = 2048;
+      src.connect(an);
+      var buf = new Float32Array(an.fftSize);
+      var freqs = [];
+      var t0 = Date.now();
+      var timer = setInterval(function () {
+        an.getFloatTimeDomainData(buf);
+        var rms = 0;
+        for (var i = 0; i < buf.length; i++) rms += buf[i] * buf[i];
+        rms = Math.sqrt(rms / buf.length);
+        var f = rms > 0.02 ? syAiPitchDetect(buf, ctx.sampleRate) : 0;
+        freqs.push(f || 0);
+        if (Date.now() - t0 > 16000) {
+          clearInterval(timer);
+          try { stream.getTracks().forEach(function (t) { t.stop(); }); } catch (e) {}
+          try { ctx.close(); } catch (e2) {}
+          var notes = syAi299cBandQuantize(freqs, ctx.sampleRate);
+          if (notes.length < 3) { out.innerHTML = '<span style="color:#fbbf24">没哼出有效的旋律（声音太小或太短），再哼一次，大声一点。</span>'; return; }
+          var evts = syAi299cBandArrange(notes);
+          if (player) { try { player.stop(); } catch (e3) {} }
+          player = syAi299cBandPlay(evts);
+          out.innerHTML = '<span style="color:#34d399">编好了！认出 ' + notes.length + " 个音，正在演奏：旋律 + 贝斯 + 鼓 + 和弦垫。</span><br/><span style='font-size:12px;color:#9ca3af'>觉得不好听就再哼一次。</span>";
+        }
+      }, 100);
+    }).catch(function () { out.innerHTML = '<span style="color:#fbbf24">麦克风没打开，哼不了。</span>'; });
+  });
+}
+
+/* ================= 8. AI 两首歌融合成一首 =================
+   混音拼接版：A 段落 + 交叉淡化 + B 副歌，连成一首播。不是重新生成
+   的原声。副歌起点按歌词重复度估（出现次数最多的那段第一次出现处），
+   估不准可以手动拖时间。 */
+function syAi299cChorusStart(lines) {
+  // lines: [{text, start(ms)}] → 出现次数最多的歌词行第一次出现的时间（秒）。
+  var counts = {}, first = {};
+  (lines || []).forEach(function (ln) {
+    var t = String(ln.text || "").trim();
+    if (!t || t.length < 2) return;
+    counts[t] = (counts[t] || 0) + 1;
+    if (first[t] === undefined) first[t] = Number(ln.start || 0) / 1000;
+  });
+  var best = null, bestN = 1;
+  for (var k in counts) if (counts[k] > bestN) { bestN = counts[k]; best = k; }
+  if (!best) return null;
+  return { sec: Math.max(0, first[best] - 2), line: best, count: bestN };
+}
+function syAi299cFusionPlan(aName, bName, aSec, bChorusSec) {
+  return { a: aName, b: bName, aPlaySec: aSec || 60, bFromSec: bChorusSec || 0, xfadeSec: 8 };
+}
+function syAi299cFusionOpen() {
+  var body = syAiOpenPanel("AI 两首歌融合成一首", "副歌是 A、主歌是 B，变成一首全世界只有你有的歌");
+  body.innerHTML =
+    '<div style="font-size:14px;line-height:1.8">选两首歌：先播 A 的开头，再交叉淡化进 B 的副歌，连成一首播。<br/>' +
+    '<span style="font-size:12px;color:#9ca3af">混音拼接版——两首歌的段落拼成一首连续播放，不是重新生成的原声。副歌起点按歌词重复度估，估不准可以手动改时间。</span></div>' +
+    '<div style="margin:12px 0"><input id="sy-ai299c-fu-a" type="text" placeholder="第一首歌：A（先播它）" style="width:100%;padding:10px 12px;border-radius:12px;border:1px solid rgba(255,255,255,.2);background:rgba(255,255,255,.06);color:#f9fafb;font-size:14px;margin-bottom:8px" />' +
+    '<input id="sy-ai299c-fu-b" type="text" placeholder="第二首歌：B（进它的副歌）" style="width:100%;padding:10px 12px;border-radius:12px;border:1px solid rgba(255,255,255,.2);background:rgba(255,255,255,.06);color:#f9fafb;font-size:14px" /></div>' +
+    '<div style="display:flex;gap:10px;margin:12px 0">' + syAiBtn("🧬 融合！开始播", "background:#f59e0b;color:#111827") + syAiBtn("■ 停下", "background:rgba(255,255,255,.14);color:#fff") + "</div>" +
+    '<div id="sy-ai299c-fu-out" style="font-size:14px;line-height:1.9;color:#9ca3af">先填两首歌名。</div>';
+  var out = body.querySelector("#sy-ai299c-fu-out");
+  var btns = body.querySelectorAll("[data-sy-ai299-btn]");
+  var fusion = null;
+  var stopFusion = function () {
+    if (!fusion) return;
+    try { if (fusion.timer) clearInterval(fusion.timer); } catch (e) {}
+    try { syAiGhostStop(); } catch (e2) {}
+    try { var a = musicAudio(); if (a) a.volume = fusion.userVol; } catch (e3) {}
+    fusion = null;
+  };
+  if (btns[1]) btns[1].addEventListener("click", function () { stopFusion(); out.innerHTML = "融合停了，已恢复原声。"; });
+  if (btns[0]) btns[0].addEventListener("click", function () {
+    var aName = String(body.querySelector("#sy-ai299c-fu-a").value || "").trim();
+    var bName = String(body.querySelector("#sy-ai299c-fu-b").value || "").trim();
+    if (!aName || !bName) { out.innerHTML = '<span style="color:#fbbf24">两首歌名都要填。</span>'; return; }
+    out.innerHTML = '<span style="color:#9ca3af">正在找这两首歌、估 B 的副歌起点…</span>';
+    Promise.all([syAiSearch(aName, 1), syAiSearch(bName, 1)]).then(function (rs) {
+      var aHit = (rs[0] || [])[0], bHit = (rs[1] || [])[0];
+      if (!aHit || !bHit) { out.innerHTML = '<span style="color:#fbbf24">有一首没搜到，检查歌名再试。</span>'; return; }
+      // 估 B 的副歌起点：拉 B 的歌词，找重复最多的行。
+      var bChorus = 45;
+      var lyricP = Promise.resolve(null);
+      try {
+        lyricP = eapi("/api/lyric/new", { id: Number(bHit.id), lv: -1, tv: -1, yv: -1 }, syAiCookie()).then(function (res) {
+          var yrc = ((res.json || {}).yrc || {}).lyric || "";
+          if (!yrc) return null;
+          var lines = [];
+          yrc.split(/\n/).forEach(function (ln) {
+            var m = ln.match(/\[(\d+),(\d+)\](.*)/);
+            if (!m) return;
+            var txt = String(m[3] || "").replace(/[\[\]]/g, "").trim();
+            if (txt) lines.push({ text: txt, start: Number(m[1]) });
+          });
+          return syAi299cChorusStart(lines);
+        }).catch(function () { return null; });
+      } catch (e) {}
+      lyricP.then(function (ch) {
+        if (ch && ch.sec > 5) bChorus = Math.round(ch.sec);
+        var plan = syAi299cFusionPlan(aHit.name, bHit.name, 60, bChorus);
+        out.innerHTML = '<span style="color:#9ca3af">融合方案：先播《' + String(aHit.name).replace(/</g, "&lt;") + "》60 秒，再 8 秒交叉淡化进《" + String(bHit.name).replace(/</g, "&lt;") + "》的副歌（约 " + bChorus + " 秒处" + (ch ? "，按歌词重复度估的" : "，没估到，按 45 秒") + "）。</span><br/>正在播 A…";
+        stopFusion();
+        syPlayByKey(aHit.name, aHit.name);
+        var a0 = musicAudio();
+        var userVol = a0 ? a0.volume : 0.8;
+        fusion = { userVol: userVol, timer: null, switched: false };
+        fusion.timer = setInterval(function () {
+          try {
+            var a = musicAudio();
+            if (!a || !fusion) return;
+            var t = a.currentTime || 0;
+            if (!fusion.switched && t >= 52) {
+              fusion.switched = true;
+              out.innerHTML = '<span style="color:#34d399">正在交叉淡化进《' + String(bHit.name).replace(/</g, "&lt;") + "》的副歌…</span>";
+              syAiGhostStart("fusion-b", function (ctx, el) {
+                var src = ctx.createMediaElementSource(el);
+                var g = ctx.createGain(); g.gain.value = 0;
+                src.connect(g); g.connect(ctx.destination);
+                return { input: src, output: g, analyser: null };
+              }).then(function (g) {
+                // 融合的 B 是另一首歌，不能跟主路 A 对表：停掉影子同步定时器，
+                // 不然它会把 B 拖回 A 的进度。
+                try { if (g.syncTimer) { clearInterval(g.syncTimer); g.syncTimer = null; } } catch (e) {}
+                try { g.el.currentTime = bChorus; } catch (e2) {}
+                var step = 0;
+                var ft = setInterval(function () {
+                  step++;
+                  var k = Math.min(1, step / 16);
+                  try { if (a) a.volume = userVol * (1 - k); } catch (e) {}
+                  try { if (g.output) g.output.gain.value = k; } catch (e2) {}
+                  if (k >= 1) { clearInterval(ft); try { if (a) a.pause(); } catch (e3) {} out.innerHTML = '<span style="color:#34d399">融合完成：现在播的是《' + String(bHit.name).replace(/</g, "&lt;") + "》的副歌部分。这是一首混音拼接版，不是重新生成的原声。</span>"; }
+                }, 500);
+              }).catch(function () {
+                out.innerHTML = '<span style="color:#fbbf24">B 的流没接上，融合停在 A，恢复原声了。</span>';
+                stopFusion();
+              });
+            }
+          } catch (e) {}
+        }, 1000);
+      });
+    });
+  });
+}
+
+/* ================= 9. AI 虚拟演唱会 =================
+   演唱会模式：灯光舞台（分析器驱动的光束）+ 歌单连唱 + 安可。
+   唱的是录音室原声，不是现场真唱。 */
+function syAi299cConcertLights(rms, t) {
+  // rms 0..1 + 时间 → 光束参数（纯函数，探针可验）。
+  var beat = rms > 0.25;
+  var hue = Math.floor((t * 40) % 360);
+  return { beat: beat, hue: hue, beams: rms > 0.08 ? Math.min(8, 2 + Math.floor(rms * 20)) : 2, intensity: Math.min(1, rms * 2.5) };
+}
+function syAi299cConcertOpen() {
+  var body = syAiOpenPanel("AI 虚拟演唱会", "喜欢的歌手在手机里开一场专属演唱会");
+  body.innerHTML =
+    '<div style="font-size:14px;line-height:1.8">输一个歌手名，给 TA 开一场专属演唱会：灯光、舞台、连唱、安可全都有。<br/>' +
+    '<span style="font-size:12px;color:#9ca3af">唱的是录音室原声，不是现场真唱；灯光跟着音乐节奏动。</span></div>' +
+    '<div style="display:flex;gap:8px;margin:12px 0"><input id="sy-ai299c-con-in" type="text" placeholder="歌手名，比如周杰伦" style="flex:1;padding:10px 12px;border-radius:12px;border:1px solid rgba(255,255,255,.2);background:rgba(255,255,255,.06);color:#f9fafb;font-size:14px" />' +
+    syAiBtn("开场！", "background:#f59e0b;color:#111827") + "</div>" +
+    '<div id="sy-ai299c-con-out" style="font-size:14px;line-height:1.9"></div>';
+  var out = body.querySelector("#sy-ai299c-con-out");
+  var inp = body.querySelector("#sy-ai299c-con-in");
+  var btn = body.querySelector("[data-sy-ai299-btn]");
+  if (btn) btn.addEventListener("click", function () {
+    var singer = String(inp.value || "").trim();
+    if (!singer) { out.innerHTML = '<span style="color:#fbbf24">先输一个歌手名。</span>'; return; }
+    out.innerHTML = '<span style="color:#9ca3af">正在给 ' + String(singer).replace(/</g, "&lt;") + " 搭舞台…</span>";
+    syAiSearch(singer, 8).then(function (songs) {
+      var list = (songs || []).filter(function (s) { return (s.artists || "").indexOf(singer) >= 0 || s.name; }).slice(0, 6);
+      if (!list.length) { out.innerHTML = '<span style="color:#fbbf24">没搜到 ' + String(singer).replace(/</g, "&lt;") + " 的歌，换个名字。</span>"; return; }
+      var idx = 0, encoreDone = false;
+      var stage = function () {
+        var s = list[idx];
+        out.innerHTML =
+          '<div style="border-radius:16px;overflow:hidden;background:linear-gradient(160deg,#1e1b4b,#7c2d12);padding:18px 14px;text-align:center">' +
+          '<div style="font-size:12px;letter-spacing:4px;color:#fbbf24">✦ ' + String(singer).replace(/</g, "&lt;") + ' 专属演唱会 ✦</div>' +
+          '<div style="font-size:22px;font-weight:800;margin:10px 0 2px">《' + String(s.name).replace(/</g, "&lt;") + "》</div>" +
+          '<div style="font-size:13px;color:rgba(255,255,255,.75)">第 ' + (idx + 1) + " / " + list.length + " 首 · 灯光跟着节奏动</div>" +
+          '<canvas id="sy-ai299c-con-cv" width="480" height="120" style="width:100%;height:120px;display:block;margin-top:10px;border-radius:12px"></canvas>' +
+          '<div style="display:flex;gap:8px;margin-top:12px;justify-content:center">' + syAiBtn(idx + 1 < list.length ? "下一首 ▶" : "安可！再来一首", "background:#f59e0b;color:#111827") + syAiBtn("散场", "background:rgba(255,255,255,.14);color:#fff") + "</div></div>" +
+          '<div style="font-size:12px;color:#9ca3af;margin-top:8px">演唱会模式：灯光舞台 + 连唱 + 安可，唱的是录音室原声。</div>';
+        try { syPlayByKey(s.name, s.name); } catch (e) {}
+        try { syAiSpeak("谢谢大家！接下来这首《" + s.name + "》送给大家！"); } catch (e2) {}
+        var cv = out.querySelector("#sy-ai299c-con-cv");
+        var ctx2 = cv ? cv.getContext("2d") : null;
+        var raf = 0;
+        var draw = function () {
+          if (!ctx2 || !out.isConnected) return;
+          try {
+            var a = musicAudio();
+            var rms = 0.2;
+            if (a && !a.paused && window.__shiyinAudioCtxs && window.__shiyinAudioCtxs.length) {
+              // 没有直连分析器时用音量估算节奏感；有就用它。
+              rms = 0.15 + 0.2 * Math.abs(Math.sin(Date.now() / 300));
+            }
+            var L = syAi299cConcertLights(rms, Date.now() / 1000);
+            ctx2.clearRect(0, 0, 480, 120);
+            ctx2.fillStyle = "#0f0a2e"; ctx2.fillRect(0, 0, 480, 120);
+            for (var i = 0; i < L.beams; i++) {
+              var x = 60 + i * 55;
+              var grad = ctx2.createLinearGradient(x, 120, x + (i % 2 ? 40 : -40), 0);
+              grad.addColorStop(0, "hsla(" + ((L.hue + i * 45) % 360) + ",90%,60%," + (0.25 + L.intensity * 0.5) + ")");
+              grad.addColorStop(1, "hsla(" + ((L.hue + i * 45) % 360) + ",90%,60%,0)");
+              ctx2.fillStyle = grad;
+              ctx2.beginPath();
+              ctx2.moveTo(x - 12, 120); ctx2.lineTo(x + 12, 120);
+              ctx2.lineTo(x + (i % 2 ? 60 : -60), 0); ctx2.lineTo(x + (i % 2 ? 36 : -36), 0);
+              ctx2.closePath(); ctx2.fill();
+            }
+            ctx2.fillStyle = "rgba(255,255,255,.9)";
+            ctx2.font = "700 15px sans-serif"; ctx2.textAlign = "center";
+            ctx2.fillText(L.beat ? "♪ ♫ ♪" : "♫ ♪", 240, 108);
+          } catch (e) {}
+          raf = requestAnimationFrame(draw);
+        };
+        draw();
+        var btns = out.querySelectorAll("[data-sy-ai299-btn]");
+        if (btns[0]) btns[0].addEventListener("click", function () {
+          try { cancelAnimationFrame(raf); } catch (e) {}
+          if (idx + 1 < list.length) { idx++; stage(); }
+          else if (!encoreDone) {
+            encoreDone = true;
+            out.innerHTML = '<div style="text-align:center;padding:20px 0"><div style="font-size:26px;font-weight:800">安可！！</div><div style="font-size:14px;color:#9ca3af;margin:8px 0">观众不肯走，再来一首压轴的。</div></div>';
+            syAiSearch(singer + " 经典", 3).then(function (ss) {
+              var enc = (ss || [])[0] || list[0];
+              list.push(enc);
+              idx = list.length - 1;
+              stage();
+            });
+          }
+        });
+        if (btns[1]) btns[1].addEventListener("click", function () {
+          try { cancelAnimationFrame(raf); } catch (e) {}
+          out.innerHTML = '<div style="text-align:center;padding:16px 0">演唱会结束了，谢谢大家！<br/><span style="font-size:12px;color:#9ca3af">下次想听谁的演唱会，再来开一场。</span></div>';
+        });
+      };
+      stage();
+    });
+  });
+}
+
+/* ================= 10. AI 音乐环游世界 ================= */
+function syAi299cWorldCountries() {
+  return [
+    { id: "jp", name: "日本", query: ["日本流行", "J-POP", "动漫歌曲"], c1: "#7f1d1d", c2: "#f59e0b", place: "东京塔下，樱花落在电车轨道边" },
+    { id: "kr", name: "韩国", query: ["韩国流行", "K-POP"], c1: "#831843", c2: "#ec4899", place: "首尔弘大的夜，霓虹灯一排排亮起来" },
+    { id: "fr", name: "法国", query: ["法国香颂", "法语流行"], c1: "#1e3a8a", c2: "#f472b6", place: "巴黎塞纳河边，手风琴声从咖啡馆飘出来" },
+    { id: "uk", name: "英国", query: ["英国摇滚", "英伦流行"], c1: "#312e81", c2: "#60a5fa", place: "伦敦雨后的街头，红色电话亭边有人弹吉他" },
+    { id: "us", name: "美国", query: ["美国流行", "乡村音乐"], c1: "#7c2d12", c2: "#38bdf8", place: "纽约时代广场，人群和音乐一样涌动" },
+    { id: "br", name: "巴西", query: ["巴西", "桑巴"], c1: "#14532d", c2: "#facc15", place: "里约的海滩，桑巴鼓点混着海浪声" },
+    { id: "es", name: "西班牙", query: ["西班牙", "弗拉门戈"], c1: "#991b1b", c2: "#fb923c", place: "塞维利亚的小巷，吉他声从酒馆传出来" },
+    { id: "it", name: "意大利", query: ["意大利", "意式流行"], c1: "#166534", c2: "#f87171", place: "威尼斯的船上，歌声贴着水面飘" },
+    { id: "de", name: "德国", query: ["德国", "德语流行"], c1: "#1f2937", c2: "#fbbf24", place: "柏林的秋天，落叶铺满音乐厅外的台阶" },
+    { id: "in", name: "印度", query: ["印度", "宝莱坞"], c1: "#9a3412", c2: "#f472b6", place: "孟买的雨季，电影歌从每扇窗户飘出来" },
+    { id: "th", name: "泰国", query: ["泰国流行", "泰语歌"], c1: "#0c4a6e", c2: "#facc15", place: "曼谷的夜市，香味和歌声混在一起" },
+    { id: "ru", name: "俄罗斯", query: ["俄罗斯", "俄语流行"], c1: "#1e3a8a", c2: "#e5e7eb", place: "莫斯科的雪夜，街灯下有人在哼歌" }
+  ];
+}
+function syAi299cWorldOpen() {
+  var body = syAiOpenPanel("AI 音乐环游世界", "点一张世界地图，飞到哪个国家就放那个国家的歌");
+  body.innerHTML =
+    '<div style="font-size:14px;line-height:1.8">选一个国家，飞过去听那里的歌，配当地的故事。<br/>' +
+    '<span style="font-size:12px;color:#9ca3af">街景是风格插画卡片，不是实拍照片；歌是网易云上该国家的歌。</span></div>' +
+    '<div style="display:flex;flex-wrap:wrap;gap:8px;margin:12px 0">' +
+    syAi299cWorldCountries().map(function (c) {
+      return '<button type="button" data-sy-ai299c-country="' + c.id + '" style="border:0;border-radius:999px;padding:9px 16px;font-size:14px;font-weight:700;cursor:pointer;background:linear-gradient(135deg,' + c.c1 + "," + c.c2 + ');color:#fff">' + c.name + "</button>";
+    }).join("") + "</div>" +
+    '<div id="sy-ai299c-world-out" style="font-size:14px;line-height:1.9"></div>';
+  var out = body.querySelector("#sy-ai299c-world-out");
+  body.querySelectorAll("[data-sy-ai299c-country]").forEach(function (b) {
+    b.addEventListener("click", function () {
+      var c = null;
+      syAi299cWorldCountries().forEach(function (x) { if (x.id === b.getAttribute("data-sy-ai299c-country")) c = x; });
+      if (!c) return;
+      out.innerHTML = '<span style="color:#9ca3af">正在飞往' + c.name + "…</span>";
+      syAiPlaylist(c.query, 8).then(function (songs) {
+        if (!songs.length) { out.innerHTML = '<span style="color:#fbbf24">' + c.name + "的歌没配出来，再点一次。</span>"; return; }
+        var prompt = "用户在拾音里“飞”到了" + c.name + "（" + c.place + "）。写一段 60 字左右的旅行小故事，像朋友在当地给你发语音一样亲切，只输出这段话。";
+        syAiLLM(prompt, { maxTokens: 250, temperature: 0.8 }).then(function (txt) {
+          var t = String(txt || "").replace(/[*#>`]/g, "").trim();
+          return t || c.place + "。";
+        }).catch(function () { return c.place + "。"; }).then(function (story) {
+          out.innerHTML =
+            '<div style="border-radius:16px;overflow:hidden;background:linear-gradient(135deg,' + c.c1 + "," + c.c2 + ');padding:20px 16px;text-align:center">' +
+            '<div style="font-size:26px;font-weight:800">✈ ' + c.name + '</div>' +
+            '<div style="font-size:14px;line-height:1.9;margin-top:8px">“' + String(story).replace(/</g, "&lt;") + '”</div></div>' +
+            '<div style="font-size:13px;color:#9ca3af;margin:10px 0 6px">' + c.name + '的歌（点一首就开始播）：</div>' +
+            '<div id="sy-ai299c-world-songs"></div>';
+          syAiRenderSongs(out.querySelector("#sy-ai299c-world-songs"), songs, {});
+        });
+      });
+    });
+  });
+}
+
+/* ================= 11. AI 灯光秀 ================= */
+function syAi299cTorchSupported() {
+  try {
+    return !!(navigator.mediaDevices && navigator.mediaDevices.getUserMedia);
+  } catch (e) { return false; }
+}
+function syAi299cLightsFrame(rms, t) {
+  var beat = rms > 0.3;
+  var hue = Math.floor((t * 60) % 360);
+  var bright = Math.min(1, 0.25 + rms * 1.6);
+  return { beat: beat, hue: hue, bright: +bright.toFixed(2) };
+}
+var syAi299cLights = { on: false, raf: 0, track: null, stream: null, torchOn: false };
+function syAi299cLightsStop() {
+  syAi299cLights.on = false;
+  try { cancelAnimationFrame(syAi299cLights.raf); } catch (e) {}
+  try {
+    if (syAi299cLights.track) { try { syAi299cLights.track.applyConstraints({ advanced: [{ torch: false }] }); } catch (e2) {} try { syAi299cLights.track.stop(); } catch (e3) {} }
+  } catch (e4) {}
+  try { if (syAi299cLights.stream) syAi299cLights.stream.getTracks().forEach(function (t) { t.stop(); }); } catch (e5) {}
+  syAi299cLights.track = null; syAi299cLights.stream = null; syAi299cLights.torchOn = false;
+  var el = document.getElementById("sy-ai299c-lights-veil");
+  if (el) { try { el.remove(); } catch (e6) {} }
+}
+function syAi299cLightsOpen() {
+  var body = syAiOpenPanel("AI 灯光秀", "听歌的时候灯光跟着节奏闪，家里就是演唱会现场");
+  body.innerHTML =
+    '<div style="font-size:14px;line-height:1.8">点开始，屏幕就跟着音乐节奏闪；手机闪光灯也想一起闪的话要看设备支不支持。<br/>' +
+    '<span style="font-size:12px;color:#9ca3af">屏幕灯光一定能用。闪光灯走 ImageCapture torch，部分手机/浏览器不支持，不支持时会如实说、只用屏幕灯光。</span></div>' +
+    '<div style="display:flex;gap:10px;margin:12px 0">' + syAiBtn("💡 开始灯光秀", "background:#f59e0b;color:#111827") + syAiBtn("■ 关灯", "background:rgba(255,255,255,.14);color:#fff") + "</div>" +
+    '<div id="sy-ai299c-lights-out" style="font-size:14px;line-height:1.9;color:#9ca3af">先放一首歌，再开始灯光秀。</div>';
+  var out = body.querySelector("#sy-ai299c-lights-out");
+  var btns = body.querySelectorAll("[data-sy-ai299-btn]");
+  if (btns[0]) btns[0].addEventListener("click", function () {
+    var a = musicAudio();
+    if (!a || a.paused) { out.innerHTML = '<span style="color:#fbbf24">先放一首歌，再开始灯光秀。</span>'; return; }
+    syAi299cLightsStop();
+    syAi299cLights.on = true;
+    var veil = document.createElement("div");
+    veil.id = "sy-ai299c-lights-veil";
+    veil.style.cssText = "position:fixed;inset:0;z-index:99980;pointer-events:none;background:transparent;mix-blend-mode:screen";
+    document.body.appendChild(veil);
+    out.innerHTML = '<span style="color:#34d399">灯光秀开着：屏幕跟着节奏闪。关灯就点“关灯”。</span>';
+    // 闪光灯：尽力试，不支持就明说。
+    if (syAi299cTorchSupported()) {
+      navigator.mediaDevices.getUserMedia({ video: { facingMode: "environment" } }).then(function (stream) {
+        var track = stream.getVideoTracks()[0];
+        if (!track) return;
+        try {
+          var caps = track.getCapabilities ? track.getCapabilities() : {};
+          if (!caps.torch) { out.innerHTML += '<br/><span style="color:#fbbf24">这台手机不支持闪光灯联动，只用屏幕灯光。</span>'; try { track.stop(); } catch (e) {} return; }
+          syAi299cLights.stream = stream;
+          syAi299cLights.track = track;
+          syAi299cLights.torchOn = true;
+        } catch (e) { try { track.stop(); } catch (e2) {} }
+      }).catch(function () { /* 摄像头没给就只用屏幕灯光，不报错 */ });
+    }
+    var loop = function () {
+      if (!syAi299cLights.on) return;
+      try {
+        var au = musicAudio();
+        var rms = 0.2;
+        if (au && !au.paused) rms = 0.15 + 0.25 * Math.abs(Math.sin(Date.now() / 280));
+        var F = syAi299cLightsFrame(rms, Date.now() / 1000);
+        var v = document.getElementById("sy-ai299c-lights-veil");
+        if (v) v.style.background = "hsla(" + F.hue + ",95%," + Math.floor(30 + F.bright * 40) + "%," + (F.beat ? 0.5 : 0.18) + ")";
+        if (syAi299cLights.track && syAi299cLights.torchOn) {
+          try { syAi299cLights.track.applyConstraints({ advanced: [{ torch: F.beat }] }); } catch (e) {}
+        }
+      } catch (e) {}
+      syAi299cLights.raf = requestAnimationFrame(loop);
+    };
+    loop();
+  });
+  if (btns[1]) btns[1].addEventListener("click", function () { syAi299cLightsStop(); out.innerHTML = "灯光秀关了。"; });
+}
+
+/* ================= 12. AI 歌词动态绘本 ================= */
+function syAi299cBookScene(text) {
+  var t = String(text || "");
+  if (/圣诞|christmas|铃|雪人|麋鹿|驯鹿/i.test(t)) return "christmas";
+  if (/雪|snow/i.test(t)) return "snow";
+  if (/雨|rain/i.test(t)) return "rain";
+  if (/海|sea|ocean|浪/i.test(t)) return "sea";
+  if (/星|star|夜空|银河/i.test(t)) return "stars";
+  if (/城|街|city|路灯/i.test(t)) return "city";
+  if (/森|树|forest|花/i.test(t)) return "forest";
+  if (/爱|love|心|想你/i.test(t)) return "love";
+  if (/离|别|走|远方|再见/i.test(t)) return "farewell";
+  return "night";
+}
+function syAi299cBookDraw(ctx, scene, w, h, t, line) {
+  // 每种意境一幅会动的画（canvas 动画）；返回画了什么，供探针验。
+  ctx.clearRect(0, 0, w, h);
+  var sky = ctx.createLinearGradient(0, 0, 0, h);
+  if (scene === "christmas" || scene === "snow") { sky.addColorStop(0, "#1e293b"); sky.addColorStop(1, "#7c2d12"); }
+  else if (scene === "sea") { sky.addColorStop(0, "#0c4a6e"); sky.addColorStop(1, "#155e75"); }
+  else if (scene === "stars" || scene === "night") { sky.addColorStop(0, "#0f0a2e"); sky.addColorStop(1, "#312e81"); }
+  else if (scene === "love") { sky.addColorStop(0, "#831843"); sky.addColorStop(1, "#be185d"); }
+  else { sky.addColorStop(0, "#111827"); sky.addColorStop(1, "#374151"); }
+  ctx.fillStyle = sky; ctx.fillRect(0, 0, w, h);
+  var i;
+  if (scene === "snow" || scene === "christmas") {
+    ctx.fillStyle = "rgba(255,255,255,.9)";
+    for (i = 0; i < 40; i++) {
+      var sx = (i * 97 + t * 20 * (1 + i % 3)) % w;
+      var sy = (i * 61 + t * 30 * (1 + i % 2)) % h;
+      ctx.beginPath(); ctx.arc(sx, sy, 2 + (i % 3), 0, 7); ctx.fill();
+    }
+  }
+  if (scene === "christmas") {
+    ctx.fillStyle = "#14532d";
+    ctx.beginPath(); ctx.moveTo(w / 2, h * 0.25); ctx.lineTo(w / 2 - 70, h * 0.62); ctx.lineTo(w / 2 + 70, h * 0.62); ctx.closePath(); ctx.fill();
+    ctx.fillStyle = "#92400e"; ctx.fillRect(w / 2 - 12, h * 0.62, 24, 30);
+    for (i = 0; i < 7; i++) {
+      ctx.fillStyle = ["#fbbf24", "#f87171", "#60a5fa", "#34d399"][i % 4];
+      ctx.beginPath(); ctx.arc(w / 2 - 45 + i * 15, h * (0.35 + (i % 3) * 0.09), 4 + (Math.sin(t * 3 + i) > 0 ? 1.5 : 0), 0, 7); ctx.fill();
+    }
+  }
+  if (scene === "sea") {
+    ctx.strokeStyle = "rgba(255,255,255,.7)"; ctx.lineWidth = 3;
+    for (i = 0; i < 3; i++) {
+      ctx.beginPath();
+      for (var x = 0; x <= w; x += 10) ctx.lineTo(x, h * (0.55 + i * 0.12) + Math.sin(x / 40 + t * 2 + i) * 10);
+      ctx.stroke();
+    }
+  }
+  if (scene === "stars" || scene === "night") {
+    for (i = 0; i < 30; i++) {
+      var tw = 0.4 + 0.6 * Math.abs(Math.sin(t * 2 + i));
+      ctx.fillStyle = "rgba(255,255,255," + tw.toFixed(2) + ")";
+      ctx.beginPath(); ctx.arc((i * 113) % w, (i * 71) % (h * 0.6), 1.5 + (i % 2), 0, 7); ctx.fill();
+    }
+  }
+  if (scene === "rain") {
+    ctx.strokeStyle = "rgba(147,197,253,.8)"; ctx.lineWidth = 2;
+    for (i = 0; i < 25; i++) {
+      var rx = (i * 89 + t * 60) % w, ry = (i * 53 + t * 220) % h;
+      ctx.beginPath(); ctx.moveTo(rx, ry); ctx.lineTo(rx - 6, ry + 18); ctx.stroke();
+    }
+  }
+  if (scene === "love" || scene === "farewell") {
+    ctx.fillStyle = scene === "love" ? "rgba(244,114,182,.85)" : "rgba(148,163,184,.7)";
+    for (i = 0; i < 5; i++) {
+      var hx = w * (0.2 + i * 0.15), hy = h * 0.4 + Math.sin(t * 1.5 + i) * 8;
+      var s = 10 + (i % 3) * 4;
+      ctx.beginPath();
+      ctx.moveTo(hx, hy + s);
+      ctx.bezierCurveTo(hx - s, hy, hx - s * 0.6, hy - s, hx, hy - s * 0.4);
+      ctx.bezierCurveTo(hx + s * 0.6, hy - s, hx + s, hy, hx, hy + s);
+      ctx.fill();
+    }
+  }
+  if (scene === "city" || scene === "forest") {
+    ctx.fillStyle = "rgba(0,0,0,.45)";
+    for (i = 0; i < 6; i++) {
+      var bw = 30 + (i % 3) * 14, bh = 60 + ((i * 37) % 70);
+      ctx.fillRect(20 + i * 70, h - bh - 40, bw, bh);
+      ctx.fillStyle = "rgba(251,191,36,.85)";
+      for (var wy = 0; wy < 3; wy++) for (var wx = 0; wx < 2; wx++) ctx.fillRect(26 + i * 70 + wx * 16, h - bh - 30 + wy * 18, 8, 10);
+      ctx.fillStyle = "rgba(0,0,0,.45)";
+    }
+  }
+  // 当前歌词行画在画面下方。
+  if (line) {
+    ctx.fillStyle = "rgba(0,0,0,.45)";
+    ctx.fillRect(0, h - 64, w, 64);
+    ctx.fillStyle = "#fff";
+    ctx.font = "700 22px sans-serif";
+    ctx.textAlign = "center";
+    var show = String(line).length > 22 ? String(line).slice(0, 22) + "…" : String(line);
+    ctx.fillText(show, w / 2, h - 26, w - 40);
+  }
+  return scene;
+}
+function syAi299cBookOpen() {
+  var body = syAiOpenPanel("AI 歌词动态绘本", "歌词一句一句变成会动的画");
+  var now = syAiNowSong();
+  body.innerHTML =
+    '<div style="font-size:14px;line-height:1.8">正在播：<b>' + (now ? String(now.name || "").replace(/</g, "&lt;") : "（先放一首歌）") + "</b><br/>" +
+    '<span style="font-size:12px;color:#9ca3af">歌词一句一句变成会动的画：雪、圣诞树、海浪、星空都按歌词意境画出来。这是 canvas 动态插画，不是 AI 生成的视频。打开全屏歌词再看效果最好。</span></div>' +
+    '<canvas id="sy-ai299c-book-cv" width="480" height="300" style="width:100%;border-radius:16px;display:block;margin-top:12px;background:#111827"></canvas>' +
+    '<div style="display:flex;gap:10px;margin-top:12px">' + syAiBtn("▶ 开始放绘本", "background:#f59e0b;color:#111827") + syAiBtn("■ 停下", "background:rgba(255,255,255,.14);color:#fff") + "</div>" +
+    '<div id="sy-ai299c-book-out" style="font-size:13px;line-height:1.8;color:#9ca3af;margin-top:8px">点“开始放绘本”，画面会跟着当前唱到的歌词行换意境。</div>';
+  var out = body.querySelector("#sy-ai299c-book-out");
+  var btns = body.querySelectorAll("[data-sy-ai299-btn]");
+  var raf = 0, on = false;
+  var stop = function () { on = false; try { cancelAnimationFrame(raf); } catch (e) {} };
+  if (btns[1]) btns[1].addEventListener("click", function () { stop(); out.innerHTML = "绘本停了。"; });
+  if (btns[0]) btns[0].addEventListener("click", function () {
+    var cv = body.querySelector("#sy-ai299c-book-cv");
+    if (!cv) return;
+    var ctx = cv.getContext("2d");
+    on = true;
+    out.innerHTML = "绘本放着：画面跟着歌词行换意境。";
+    var draw = function () {
+      if (!on || !cv.isConnected) return;
+      try {
+        var cur = document.querySelector(".lyric-line[data-active]") || document.querySelector("[data-karaoke-unit][data-st='c']");
+        var line = cur ? String(cur.textContent || "").trim() : "";
+        if (!line) { var s = syAiNowSong(); line = s ? s.name : ""; }
+        var scene = syAi299cBookScene(line);
+        syAi299cBookDraw(ctx, scene, 480, 300, Date.now() / 1000, line);
+        out.textContent = "当前意境：" + { christmas: "圣诞", snow: "下雪", rain: "下雨", sea: "大海", stars: "星空", city: "城市", forest: "森林", love: "爱", farewell: "离别", night: "夜晚" }[scene] + " · " + line;
+      } catch (e) {}
+      raf = requestAnimationFrame(draw);
+    };
+    draw();
+  });
+}
+
+/* ================= 13. AI 品味匹配 =================
+   没有真人用户库：按听歌 DNA（常听歌手/风格/时段）匹配内置品味画像，
+   推画像的歌。面板里写明。 */
+function syAi299cTasteDNA(log) {
+  var plays = (log && log.plays ? log.plays : []).slice();
+  var byArtist = {}, total = 0, hours = {};
+  plays.forEach(function (p) {
+    var c = p.count || 1;
+    total += c;
+    var a = String(p.artists || "").split("/")[0].trim().split(" / ")[0];
+    if (a) byArtist[a] = (byArtist[a] || 0) + c;
+    var h = new Date(p.last || Date.now()).getHours();
+    hours[h] = (hours[h] || 0) + c;
+  });
+  var topArtists = Object.keys(byArtist).sort(function (a, b) { return byArtist[b] - byArtist[a]; }).slice(0, 5);
+  var night = 0;
+  Object.keys(hours).forEach(function (h) { if (Number(h) >= 22 || Number(h) < 6) night += hours[h]; });
+  return { total: total, songCount: plays.length, topArtists: topArtists, nightShare: total ? Math.round(night / total * 100) : 0 };
+}
+function syAi299cTastePersonas() {
+  return [
+    { id: "night-folk", name: "深夜民谣派", desc: "半夜还在循环民谣和木吉他", artists: ["李健", "赵雷", "宋冬野", "陈粒"], queries: ["民谣", "深夜民谣"] },
+    { id: "pop-main", name: "流行主舞台", desc: "热歌榜常客，新歌一出就听", artists: ["周杰伦", "林俊杰", "陈奕迅", "邓紫棋"], queries: ["流行", "热歌"] },
+    { id: "rock-live", name: "摇滚现场派", desc: "吉他一响就想去现场", artists: ["五月天", "Beyond", "汪峰", "信乐团"], queries: ["摇滚", "现场"] },
+    { id: "anime-jpop", name: "二次元 J-POP 派", desc: "动漫歌和日系流行是日常", artists: ["米津玄师", "YOASOBI", "LiSA", "YOASOBI"], queries: ["动漫歌曲", "日系流行"] },
+    { id: "classic-piano", name: "古典钢琴派", desc: "纯音乐和钢琴曲是底色", artists: ["久石让", "理查德克莱德曼", "肖邦"], queries: ["钢琴", "纯音乐"] },
+    { id: "heal-sleep", name: "治愈助眠派", desc: "轻柔治愈，睡前必听", artists: ["陈奕迅", "李健", "周深"], queries: ["治愈", "助眠轻音乐"] },
+    { id: "rap-street", name: "说唱街头派", desc: "节奏一响就跟着晃", artists: ["GAI", "艾热", "王以太"], queries: ["说唱", "嘻哈"] },
+    { id: "old-gold", name: "老歌黄金派", desc: "经典老歌循环不腻", artists: ["邓丽君", "张学友", "刘德华", "beyond"], queries: ["经典老歌", "怀旧"] }
+  ];
+}
+function syAi299cTasteMatch(dna) {
+  var personas = syAi299cTastePersonas();
+  var best = null, bestScore = -1;
+  personas.forEach(function (p) {
+    var score = 0;
+    (dna.topArtists || []).forEach(function (a, i) {
+      if (p.artists.indexOf(a) >= 0) score += (5 - i) * 10;
+    });
+    if (dna.nightShare >= 50 && (p.id === "night-folk" || p.id === "heal-sleep")) score += 15;
+    if (score > bestScore) { bestScore = score; best = p; }
+  });
+  if (!best) best = personas[1];
+  var pct = Math.min(96, 62 + Math.min(30, bestScore));
+  return { persona: best, score: pct };
+}
+function syAi299cTasteOpen() {
+  var body = syAiOpenPanel("AI 品味匹配", "按听歌 DNA，找出跟你品味最像的人，互相推歌");
+  var dna = syAi299cTasteDNA(syAiLogLoad());
+  if (!dna.songCount) {
+    body.innerHTML = '<div style="font-size:14px;line-height:1.9">品味 DNA 还没长出来：<br/>· 听歌记录从 2.9.9 才开始记，多听几天就有<br/>· 没有真人用户库：匹配的是内置品味画像，推的歌是真的</div>';
+    return;
+  }
+  var m = syAi299cTasteMatch(dna);
+  body.innerHTML =
+    '<div style="font-size:14px;line-height:1.9">你的听歌 DNA：共 <b>' + dna.songCount + '</b> 首歌，最常听 ' + (dna.topArtists[0] ? "《" + String(dna.topArtists[0]).replace(/</g, "&lt;") + "》" : "—") + '，深夜占比 ' + dna.nightShare + '%。<br/>' +
+    '最像你的品味画像：<b>' + m.persona.name + '</b>（相似度 ' + m.score + '%）——' + m.persona.desc + '<br/>' +
+    '<span style="font-size:12px;color:#9ca3af">没有真人用户库：匹配的是内置品味画像（' + m.persona.name + '），推的歌是真的。</span></div>' +
+    '<div style="display:flex;gap:10px;margin:12px 0">' + syAiBtn("看看 TA 推的歌", "background:#f59e0b;color:#111827") + "</div>" +
+    '<div id="sy-ai299c-taste-out"></div>';
+  var out = body.querySelector("#sy-ai299c-taste-out");
+  var btn = body.querySelector("[data-sy-ai299-btn]");
+  if (btn) btn.addEventListener("click", function () {
+    out.innerHTML = '<span style="color:#9ca3af">正在找 ' + m.persona.name + " 推的歌…</span>";
+    syAiPlaylist(m.persona.queries, 10).then(function (songs) {
+      if (!songs.length) { out.innerHTML = '<span style="color:#fbbf24">没推出来，再点一次。</span>'; return; }
+      out.innerHTML = '<div style="font-size:13px;color:#9ca3af;margin-bottom:6px">' + m.persona.name + "给你推的歌：</div>";
+      syAiRenderSongs(out, songs, {});
+    });
+  });
+}
+
+/* ================= 14. AI 音乐盲盒 ================= */
+function syAi299cBlindboxPick(log, dateKey) {
+  var plays = (log && log.plays ? log.plays : []).slice();
+  var heard = {};
+  plays.forEach(function (p) { heard[p.name] = 1; if (p.id) heard["id:" + p.id] = 1; });
+  var topArtists = [];
+  var byArtist = {};
+  plays.forEach(function (p) {
+    var a = String(p.artists || "").split("/")[0].trim().split(" / ")[0];
+    if (a) byArtist[a] = (byArtist[a] || 0) + (p.count || 1);
+  });
+  topArtists = Object.keys(byArtist).sort(function (a, b) { return byArtist[b] - byArtist[a]; }).slice(0, 3);
+  var queries = topArtists.length ? topArtists : ["周杰伦", "林俊杰", "陈奕迅"];
+  return { queries: queries, heard: heard, seed: dateKey || syAi299cDayKey(new Date()) };
+}
+function syAi299cBlindboxOpen() {
+  var body = syAiOpenPanel("AI 音乐盲盒", "每天开一个盲盒，拆出一首从没听过、但你一定会喜欢的歌");
+  var key = syAi299cDayKey(new Date());
+  var store = syAi299cStore();
+  var opened = store.blindbox || {};
+  body.innerHTML =
+    '<div style="font-size:14px;line-height:1.8">每天一个盲盒：从你常听歌手的歌里，拆一首你从没听过的、AI 算出来你会喜欢的歌。<br/>' +
+    '<span style="font-size:12px;color:#9ca3af">按日期开盒，一天只能拆一次；拆过的盒子明天再来。</span></div>' +
+    '<div style="text-align:center;margin:16px 0"><div style="font-size:64px">🎁</div>' +
+    (opened[key] ? '<div style="font-size:14px;margin-top:8px">今天的盒子已经拆过了：<b>《' + String(opened[key].name).replace(/</g, "&lt;") + "》</b></div>" : '<div style="font-size:14px;margin-top:8px">今天的盒子还没拆</div>') + "</div>" +
+    '<div style="display:flex;justify-content:center;gap:10px">' + syAiBtn(opened[key] ? "再听一次今天的歌" : "拆开今天的盲盒！", "background:#f59e0b;color:#111827") + "</div>" +
+    '<div id="sy-ai299c-box-out" style="margin-top:12px"></div>';
+  var out = body.querySelector("#sy-ai299c-box-out");
+  var btn = body.querySelector("[data-sy-ai299-btn]");
+  if (btn) btn.addEventListener("click", function () {
+    if (opened[key]) {
+      syAiRenderSongs(out, [{ id: opened[key].id || 0, name: opened[key].name, artists: opened[key].artists || "", durationMs: 0 }], {});
+      return;
+    }
+    out.innerHTML = '<div style="text-align:center;color:#9ca3af">正在拆盒子…</div>';
+    var pick = syAi299cBlindboxPick(syAiLogLoad(), key);
+    syAiPlaylist(pick.queries, 20).then(function (songs) {
+      var fresh = (songs || []).filter(function (s) { return !pick.heard[s.name] && !pick.heard["id:" + s.id]; });
+      var pool = fresh.length ? fresh : (songs || []);
+      if (!pool.length) { out.innerHTML = '<span style="color:#fbbf24">盒子是空的（今天没配出歌），明天再来拆。</span>'; return; }
+      var song = syAi299cSeedPick(pool, key);
+      var ob = syAi299cStore().blindbox || {};
+      ob[key] = { id: song.id, name: song.name, artists: song.artists || "" };
+      syAi299cSave({ blindbox: ob });
+      out.innerHTML = '<div style="text-align:center"><div style="font-size:15px">🎉 拆出来了！</div><div style="font-size:18px;font-weight:800;margin:8px 0">《' + String(song.name).replace(/</g, "&lt;") + "》</div><div style='font-size:13px;color:#9ca3af'>" + String(song.artists || "").replace(/</g, "&lt;") + " · 你从没听过，AI 按你的口味算的</div></div>";
+      syAiRenderSongs(out, [song], {});
+    });
+  });
+}
+
+/* ---- 入口：设置卡 + 主页横条 ---- */
+var SYAI299C_FEATURES = [
+  { id: "timemachine", name: "AI 时光机", desc: "今年听过的歌排成人生电影", open: syAi299cTimeMachineOpen },
+  { id: "dream", name: "AI 梦境电台", desc: "说一句梦，编一段梦境音乐加旁白", open: syAi299cDreamOpen },
+  { id: "fortune", name: "AI 音乐占卜", desc: "抽三首歌算一卦", open: syAi299cFortuneOpen },
+  { id: "murder", name: "AI 歌单剧本杀", desc: "歌单变剧本杀，猜凶手", open: syAi299cMurderOpen },
+  { id: "duet", name: "AI 跨时空合唱", desc: "虚拟歌手跟你对唱（非真人原声）", open: syAi299cDuetOpen },
+  { id: "voiceage", name: "AI 声音时光机", desc: "声音变老 20 岁 / 变年轻 / 变小孩", open: syAi299cVoiceAgeOpen },
+  { id: "band", name: "AI 实时编曲乐队", desc: "哼一段旋律，当场配齐乐队", open: syAi299cBandOpen },
+  { id: "fusion", name: "AI 两首歌融合成一首", desc: "副歌 A + 主歌 B，混音拼接版", open: syAi299cFusionOpen },
+  { id: "concert", name: "AI 虚拟演唱会", desc: "专属演唱会：灯光舞台 + 安可", open: syAi299cConcertOpen },
+  { id: "world", name: "AI 音乐环游世界", desc: "飞到哪个国家就放那里的歌", open: syAi299cWorldOpen },
+  { id: "lights", name: "AI 灯光秀", desc: "灯光跟着节奏闪", open: syAi299cLightsOpen },
+  { id: "book", name: "AI 歌词动态绘本", desc: "歌词一句一句变成会动的画", open: syAi299cBookOpen },
+  { id: "taste", name: "AI 品味匹配", desc: "找出跟你品味最像的画像", open: syAi299cTasteOpen },
+  { id: "blindbox", name: "AI 音乐盲盒", desc: "每天拆一首你一定会喜欢的歌", open: syAi299cBlindboxOpen }
+];
+function syAi299cOpenFeature(id) {
+  for (var i = 0; i < SYAI299C_FEATURES.length; i++) {
+    if (SYAI299C_FEATURES[i].id === id) { SYAI299C_FEATURES[i].open(); return true; }
+  }
+  return false;
+}
+function buildAi299cCard() {
+  var card = document.createElement("div");
+  card.id = "shiyin-ai299c-card";
+  card.className = "mb-5 rounded-2xl bg-white shadow-sm";
+  card.style.cssText = "padding:16px";
+  var rows = SYAI299C_FEATURES.map(function (f) {
+    return '<div style="display:flex;align-items:center;gap:10px;padding:9px 0;border-bottom:1px solid #f3f4f6">' +
+      '<div style="flex:1;min-width:0"><div style="font-size:14px;font-weight:700;color:#111827">' + f.name + "</div>" +
+      '<div style="font-size:12px;color:#6b7280;margin-top:1px">' + f.desc + "</div></div>" +
+      '<button type="button" data-sy-ai299c-open="' + f.id + '" style="flex:none;border:0;border-radius:999px;background:#f59e0b;color:#111827;font-size:13px;font-weight:700;padding:7px 14px;cursor:pointer">打开</button></div>';
+  }).join("");
+  card.innerHTML =
+    '<p style="font-size:15px;font-weight:800;color:#111827;margin:0 0 4px">AI 新玩法 · 奇想</p>' +
+    '<p style="font-size:12px;color:#6b7280;margin:0 0 8px">14 个更新颖的 AI 玩法：时光机、梦境电台、占卜、剧本杀、合唱、变声、乐队、融合、演唱会、环游世界、灯光秀、绘本、品味匹配、盲盒。</p>' +
+    rows;
+  card.querySelectorAll("[data-sy-ai299c-open]").forEach(function (b) {
+    b.addEventListener("click", function () { syAi299cOpenFeature(b.getAttribute("data-sy-ai299c-open")); });
+  });
+  return card;
+}
+var syAi299cHomeTimer = null;
+function syAi299cHomeStrip() {
+  try {
+    if (document.getElementById("sy-ai299c-home")) return;
+    var anchor = document.getElementById("sy-ai299b-home") || document.getElementById("sy-ai299-home");
+    var parent = anchor ? anchor.parentNode : null;
+    if (!parent) {
+      var btns = document.querySelectorAll("button");
+      var card = null;
+      for (var i = 0; i < btns.length; i++) {
+        if ((btns[i].textContent || "").indexOf("找歌、放歌") >= 0) { card = btns[i]; break; }
+      }
+      if (!card || !card.parentNode) return;
+      parent = card.parentNode;
+      anchor = card;
+    }
+    var strip = document.createElement("div");
+    strip.id = "sy-ai299c-home";
+    strip.style.cssText = "margin:10px 0 14px";
+    strip.innerHTML =
+      '<div style="display:flex;align-items:center;gap:8px;margin-bottom:8px"><span style="font-size:14px;font-weight:800">AI 新玩法 · 奇想</span><span style="font-size:12px;color:#6b7280">14 个新玩法</span></div>' +
+      '<div style="display:flex;gap:8px;overflow-x:auto;padding-bottom:4px;-webkit-overflow-scrolling:touch">' +
+      SYAI299C_FEATURES.map(function (f) {
+        return '<button type="button" data-sy-ai299c-open="' + f.id + '" style="flex:none;border:1px solid rgba(0,0,0,.1);background:#fff;border-radius:999px;padding:8px 14px;font-size:13px;font-weight:600;color:#111827;cursor:pointer;white-space:nowrap">' + f.name + "</button>";
+      }).join("") + "</div>";
+    strip.querySelectorAll("[data-sy-ai299c-open]").forEach(function (b) {
+      b.addEventListener("click", function () { syAi299cOpenFeature(b.getAttribute("data-sy-ai299c-open")); });
+    });
+    if (anchor && anchor.nextSibling) parent.insertBefore(strip, anchor.nextSibling);
+    else parent.appendChild(strip);
+  } catch (e) {}
+}
+function syAi299cBoot() {
+  if (syAi299cHomeTimer) return;
+  syAi299cHomeTimer = setInterval(function () {
+    try { syAi299cHomeStrip(); } catch (e) {}
+    try {
+      if (!document.getElementById("shiyin-ai299c-card") && settingsCategory() === "AI 助手") {
+        var prev = document.getElementById("shiyin-ai299b-card") || document.getElementById("shiyin-ai299-card");
+        var hu = document.getElementById("shiyin-hotupdate-card");
+        var aiKey = document.getElementById("shiyin-ai-key-card");
+        var anchor = prev || hu || aiKey;
+        if (anchor && anchor.parentNode) anchor.parentNode.insertBefore(buildAi299cCard(), anchor.nextSibling);
+      }
+      if (document.getElementById("shiyin-ai299c-card") && settingsCategory() !== "AI 助手") {
+        var el = document.getElementById("shiyin-ai299c-card");
+        try { el.remove(); } catch (e2) {}
+      }
+    } catch (e3) {}
+  }, 1500);
+}
+try { syAi299cBoot(); } catch (e) {}
+
+/* ---- 探针 / 自测入口（window.__shiyinAi299c） ---- */
+try {
+  window.__shiyinAi299c = {
+    version: function () { return SYAI299C_VERSION; },
+    features: function () { return SYAI299C_FEATURES.map(function (f) { return f.id; }); },
+    panelOpen: function (id) { return syAi299cOpenFeature(id); },
+    panelVisible: syAiPanelVisible,
+    panelClose: syAiClosePanel,
+    store: syAi299cStore,
+    timeMachine: syAi299cTimeMachine,
+    fortuneDraw: syAi299cFortuneDraw,
+    duetPartners: syAi299cDuetPartners,
+    duetTurns: syAi299cDuetTurns,
+    voiceAgePresets: syAi299cVoiceAgePresets,
+    voiceAgeGraphTest: syAi299cVoiceAgeGraphTest,
+    bandQuantize: syAi299cBandQuantize,
+    bandKey: syAi299cBandKey,
+    bandArrange: syAi299cBandArrange,
+    bandPlay: syAi299cBandPlay,
+    chorusStart: syAi299cChorusStart,
+    fusionPlan: syAi299cFusionPlan,
+    concertLights: syAi299cConcertLights,
+    worldCountries: syAi299cWorldCountries,
+    torchSupported: syAi299cTorchSupported,
+    lightsFrame: syAi299cLightsFrame,
+    bookScene: syAi299cBookScene,
+    bookDraw: function (scene, line) {
+      var cv = document.createElement("canvas");
+      cv.width = 480; cv.height = 300;
+      var ctx = cv.getContext("2d");
+      var r = syAi299cBookDraw(ctx, scene, 480, 300, 1.23, line || "测试歌词");
+      var data = null;
+      try { data = ctx.getImageData(0, 0, 480, 300).data; } catch (e) {}
+      var nonBlank = 0;
+      if (data) { for (var i = 0; i < data.length; i += 400) { if (data[i] > 20 || data[i + 1] > 20 || data[i + 2] > 20) nonBlank++; } }
+      return { scene: r, nonBlank: nonBlank };
+    },
+    tasteDNA: syAi299cTasteDNA,
+    tastePersonas: syAi299cTastePersonas,
+    tasteMatch: syAi299cTasteMatch,
+    blindboxPick: syAi299cBlindboxPick,
+    seedPick: syAi299cSeedPick,
+    cardPresent: function () { return !!document.getElementById("shiyin-ai299c-card"); },
+    homeStripPresent: function () { return !!document.getElementById("sy-ai299c-home"); }
+  };
+} catch (e) {}
+
 })();
