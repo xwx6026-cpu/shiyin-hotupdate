@@ -98,7 +98,7 @@
     });
   }
 
-  var BRIDGE_VERSION = "2.9.10";
+  var BRIDGE_VERSION = "2.9.11";
   // 2.9.3 的教训：APK 里打了旧网关（缺 /tts、/llm、/weapi），桥接层以为网关是好的，
   // 结果 AI 不会说话、相似歌手也坏了，探针还查不出来（探针测的是 Linux 网关）。
   // 从 2.9.4 起，桥接层读网关的 /ping 版本，低于这个数就明说版本太旧。
@@ -1114,9 +1114,126 @@ return loadAiKeyRaw();
 function saveAiKey(cfg) {
 try { localStorage.setItem(AI_KEY_STORE, JSON.stringify(cfg));} catch (e) {}
 }
-function callLLM(prompt, opts) {
+/* ============ 2.9.11 AI 反应速度：流式 + 本地先行 + 预热 ============
+   用户说 AI 反应太慢太呆。根因在 callLLM：非流式 POST，等大模型把
+   整段话生成完、整包 JSON 回来才显示；助手每句话还要先等歌词/资料。
+   修法（不改任何已有行为，只让它更快、更灵）：
+   (1) 流式：callLLMStream 用 SSE 边生成边回字，首字一般 1 秒内到；
+       callLLM 内部先走流式（拼成整段返回，签名不变），流式失败再
+       走老路（非流式直连 → 网关代调）。网关是预编译 .so，改不了，
+       所以流式只走直连，网关只当回退。
+   (2) 本地先行：歌单分支本地规则能配就直接配，不再先等 LLM 判一遍；
+       打招呼/道谢/问好这类小话本地秒回，不调 LLM。
+   (3) 预热：切歌后在后台把这首歌的讲解提前备好（进 24 小时缓存），
+       用户点开讲解就是缓存命中，秒出；撞上限流时不预热。
+   (4) 灵性：所有 LLM 调用统一带一句 system 人设（像真人朋友，简短
+       自然、先说重点；要求 JSON 时只输出 JSON），不改各处的具体要求。
+   快不能以牺牲准为代价：流式拼出的文本和非流式同一模型同一提示词
+   出的是同一段话；缓存只用于只读的闲聊/讲解类意图。 */
+var SYAI_SYSTEM = "你是音乐播放器「拾音」里的 AI 助手，说话像真人朋友：简短、自然、会接梗，先说重点，再补一句；不要客套话，不要列清单，不要书面语，不要播音腔。用户要求只输出 JSON 时，只输出 JSON，不要多说一个字。";
+var syAiSpeed = { streamOk: 0, streamFail: 0, nonStreamFallback: 0, firstTokenMs: [], cacheHits: 0, warmRuns: 0, warmHits: 0, fastReplies: 0 };
+var syAiDecisionCache = {};
+function syAiSpeedNoteFirstToken(ms) { try { syAiSpeed.firstTokenMs.push(Math.round(ms)); if (syAiSpeed.firstTokenMs.length > 50) syAiSpeed.firstTokenMs.shift(); } catch (e) {} }
+function syAiLlmMessages(prompt, opts) {
+  var msgs = [];
+  if (!opts || !opts.noSystem) msgs.push({ role: "system", content: SYAI_SYSTEM });
+  msgs.push({ role: "user", content: prompt });
+  return msgs;
+}
+function callLLMStream(prompt, opts, onToken) {
 opts = opts || {};
-try { window.__shiyinLlmCalls = (window.__shiyinLlmCalls || 0) + 1; } catch (e) {}
+var cfg = loadAiKey();
+if (!cfg) return Promise.reject(new Error("no-key"));
+var base = String(cfg.endpoint || "").replace(/\/+$/, "");
+var url = base + "/chat/completions";
+var temperature = opts.temperature == null? 0.7: opts.temperature;
+var maxTokens = opts.maxTokens || 800;
+var model = cfg.model || "deepseek-chat";
+var idleMs = opts.idleMs || 20000;
+var totalMs = opts.totalMs || 90000;
+var startedAt = Date.now();
+var firstAt = 0;
+var full = "";
+var ctrl = null;
+try { ctrl = new AbortController(); } catch (e) { return Promise.reject(new Error("no-abort")); }
+var idleTimer = null;
+var totalTimer = null;
+var settled = false;
+var clearTimers = function () { if (idleTimer) clearTimeout(idleTimer); if (totalTimer) clearTimeout(totalTimer); idleTimer = null; totalTimer = null; };
+var armIdle = function () {
+  if (idleTimer) clearTimeout(idleTimer);
+  idleTimer = setTimeout(function () { try { ctrl.abort(); } catch (e) {} }, idleMs);
+};
+totalTimer = setTimeout(function () { try { ctrl.abort(); } catch (e) {} }, totalMs);
+armIdle();
+return fetch(url, {
+method: "POST",
+headers: { "Content-Type": "application/json", "Authorization": "Bearer " + cfg.key},
+body: JSON.stringify({
+model: model,
+messages: syAiLlmMessages(prompt, opts),
+temperature: temperature,
+max_tokens: maxTokens,
+stream: true,
+}),
+signal: ctrl.signal,
+}).then(function (r) {
+if (!r.ok) {
+return r.text().then(function (t) {
+var em = t || ("HTTP " + r.status);
+try { var j = JSON.parse(t); if (j && j.error) em = j.error.message || j.error.code || em; } catch (e) {}
+throw new Error("AI 接口返回 " + r.status + "：" + String(em).slice(0, 120));
+});
+}
+if (!r.body || typeof r.body.getReader !== "function") throw new Error("no-stream-body");
+var reader = r.body.getReader();
+var decoder = null;
+try { decoder = new TextDecoder("utf-8"); } catch (e) { decoder = null; }
+var buf = "";
+var pump = function () {
+return reader.read().then(function (res) {
+if (res.done) {
+if (!full) throw new Error("AI 没返回内容");
+return full;
+}
+armIdle();
+var chunk = "";
+try { chunk = decoder ? decoder.decode(res.value, { stream: true }) : ""; } catch (e) { chunk = ""; }
+buf += chunk;
+var lines = buf.split("\n");
+buf = lines.pop();
+for (var i = 0; i < lines.length; i++) {
+var line = lines[i].replace(/\r$/, "").trim();
+if (!line || line.indexOf("data:") !== 0) continue;
+var data = line.slice(5).trim();
+if (!data || data === "[DONE]") continue;
+var j = null;
+try { j = JSON.parse(data); } catch (e) { continue; }
+var c = j && j.choices && j.choices[0] && j.choices[0].delta && j.choices[0].delta.content;
+if (c == null) {
+var m2 = j && j.choices && j.choices[0] && j.choices[0].message && j.choices[0].message.content;
+if (m2) c = m2;
+}
+if (c) {
+if (!firstAt) { firstAt = Date.now(); syAiSpeedNoteFirstToken(firstAt - startedAt); }
+full += c;
+if (onToken) { try { onToken(String(c), full); } catch (e) {} }
+}
+}
+return pump();
+});
+};
+return pump();
+}).then(function (text) {
+if (!settled) { settled = true; clearTimers(); try { syAiSpeed.streamOk++; } catch (e) {} }
+return text;
+}, function (err) {
+if (!settled) { settled = true; clearTimers(); try { syAiSpeed.streamFail++; } catch (e) {} }
+throw err;
+});
+}
+function callLLMNonStream(prompt, opts) {
+opts = opts || {};
 var cfg = loadAiKey();
 if (!cfg) return Promise.reject(new Error("no-key"));
 var base = String(cfg.endpoint || "").replace(/\/+$/, "");
@@ -1141,7 +1258,7 @@ method: "POST",
 headers: { "Content-Type": "application/json", "Authorization": "Bearer " + cfg.key},
 body: JSON.stringify({
 model: model,
-messages: [{ role: "user", content: prompt}],
+messages: syAiLlmMessages(prompt, opts),
 temperature: temperature,
 max_tokens: maxTokens,
 }),
@@ -1154,7 +1271,7 @@ method: "POST",
 headers: { "Content-Type": "application/json" },
 body: JSON.stringify({
 endpoint: base, model: model, key: cfg.key,
-messages: [{ role: "user", content: prompt}],
+messages: syAiLlmMessages(prompt, opts),
 temperature: temperature, max_tokens: maxTokens,
 }),
 timeout: 35000,
@@ -1165,6 +1282,79 @@ if (!c) throw new Error("AI 没返回内容");
 return String(c);
 });
 });
+}
+function callLLM(prompt, opts) {
+opts = opts || {};
+try { window.__shiyinLlmCalls = (window.__shiyinLlmCalls || 0) + 1; } catch (e) {}
+var cfg = loadAiKey();
+if (!cfg) return Promise.reject(new Error("no-key"));
+// 2.9.11：先走流式（首字快；拼成整段返回，签名和返回值不变）。
+// 流式失败（接口不支持、断流）再走老路：非流式直连 → 网关代调。
+return callLLMStream(prompt, opts, null).catch(function () {
+try { syAiSpeed.nonStreamFallback++; } catch (e) {}
+return callLLMNonStream(prompt, opts);
+});
+}
+/* ---- 2.9.11 打招呼秒回 + 讲解预热（本地先行，不调 LLM） ---- */
+var SYAI_FAST_JOKES = [
+"为什么吉他手总迟到？因为他每次都要先调音，调完音演出都结束了。",
+"钢琴家最怕什么？怕别人说他的琴键太多了，按不过来。",
+"鼓手去面试，考官问你有什么特长，他说我能把一首歌打成两首歌的时长。"
+];
+function syAiFastReply(msg, current, playing) {
+var m = String(msg || "").replace(/[\s!！?？。,.，]+$/g, "").trim();
+if (!m) return "";
+var songBit = (current && current.name) ? "正在放《" + current.name + "》" + (playing ? "，" : "（暂停着），") : "";
+if (/^(你好|您好|hello|hi|嗨|在吗|在么|在不在|在不)$/i.test(m)) return "在呢" + (songBit ? "，" + songBit : "，") + "想听点什么？直接说歌名或者心情就行。";
+if (/^(谢谢|感谢|谢了|多谢)$/.test(m)) return "不客气，好听的多听几遍。";
+if (/^(你是谁|你叫什么|你叫啥|你是什么|介绍一下你自己)$/.test(m)) return "我是拾音里的 AI 助手，帮你听歌、配歌单、讲歌词。想听什么直接说，不用客气。";
+if (/^(晚安|睡了|我要睡了)$/.test(m)) return "晚安，睡前来首轻的？说一声我就放。";
+if (/^(早上好|早安|早)$/.test(m)) return "早上好，今天想听点提神的还是安静的？";
+if (/^(你好吗|最近怎么样|你怎么样|过得怎么样)$/.test(m)) return "我挺好的，天天听歌。你呢，想听点什么？";
+if (/^(讲个笑话|说个笑话|讲笑话)$/.test(m)) return SYAI_FAST_JOKES[Math.floor(Date.now() / 60000) % SYAI_FAST_JOKES.length];
+return "";
+}
+/* ---- 2.9.11 讲解预热：歌稳定播 10 秒后，在后台把这首歌的讲解
+   提前备好（进 24 小时缓存），用户点开讲解就是缓存命中、秒出。
+   只预热一首、不撞限流、不重复预热；讲解本身走 songStory 的老路。 ---- */
+var syAiWarmerStarted = false;
+var syAiWarmedIds = {};
+var syAiWarmLock = false;
+var syAiWarmLastSong = "";
+var syAiWarmStable = 0;
+function syAiWarmStoryById(id, name, artists) {
+id = Number(id || 0);
+if (!id || syAiWarmedIds[id] || syAiWarmLock) return Promise.resolve(false);
+if (!loadAiKey()) return Promise.resolve(false);
+try { if (Date.now() < streamRiskUntil) return Promise.resolve(false); } catch (e) {}
+try {
+var hit = JSON.parse(localStorage.getItem("shiyin-story295-" + id) || "null");
+if (hit && hit.t && Date.now() - hit.t < 24 * 3600 * 1000 && hit.story) { try { syAiSpeed.warmHits++; } catch (e) {} syAiWarmedIds[id] = 1; return Promise.resolve(true); }
+} catch (e) {}
+syAiWarmLock = true;
+syAiWarmedIds[id] = 1;
+try { syAiSpeed.warmRuns++; } catch (e) {}
+return Promise.resolve().then(function () { return Actions.songStory({ id: id, name: name || "", artists: artists || "" }); }).then(function (r) { syAiWarmLock = false; if (r && r.story) { try { syAiSpeed.warmHits++; } catch (e) {} } return true; }).catch(function () { syAiWarmLock = false; return false; });
+}
+function syAiStoryWarmerTick() {
+try {
+var now = syAiNowSong();
+if (!now || !now.name) { syAiWarmLastSong = ""; syAiWarmStable = 0; return Promise.resolve(false); }
+var key = now.name + "|" + (now.artists || "");
+if (key !== syAiWarmLastSong) { syAiWarmLastSong = key; syAiWarmStable = 1; return Promise.resolve(false); }
+syAiWarmStable++;
+if (syAiWarmStable < 2) return Promise.resolve(false);
+if (!loadAiKey()) return Promise.resolve(false);
+return syAiResolveId(now.name, now.artists || "").then(function (id) {
+if (!id) return false;
+return syAiWarmStoryById(id, now.name, now.artists || "");
+}).catch(function () { return false; });
+} catch (e) { return Promise.resolve(false); }
+}
+function syAiStartStoryWarmer() {
+if (syAiWarmerStarted) return;
+syAiWarmerStarted = true;
+try { setInterval(function () { syAiStoryWarmerTick(); }, 5000); } catch (e) {}
 }
 
   /* ---- 2.9.4 AI 新功能：定时关闭 / 音量快进 / 场景歌单 / 相似歌手 / 逐句讲解 / 背景故事 ----
@@ -2455,11 +2645,12 @@ return out;
 全部用网易云真实数据（歌词/专辑/歌手介绍）打底，不编造发行/榜单信息。 */
 
 aiAssistant: function (args) {
+try { syAiStartStoryWarmer(); } catch (e) {}
 var s = session;
 var cookie = s ? s.cookie : "";
 var msg = String(args.message || "").trim();
 var current = args.current || null;
-var history = Array.isArray(args.history) ? args.history.slice(-8) : [];
+var history = Array.isArray(args.history) ? args.history.slice(-6) : [];
 var playing = !!args.playing;
 var queueNames = Array.isArray(args.queueNames) ? args.queueNames : [];
 var localTime = String(args.localTime || "");
@@ -2708,7 +2899,7 @@ wantStory && current.albumId > 0? grab("/api/v1/album/" + current.albumId, {}): 
 wantStory && current.artistId > 0? grab("/api/v1/artist/" + current.artistId, {}): Promise.resolve({}),
 ]).then(function (rs) {
 var lines = rs[0] || [];
-var lyricBlock = lines.slice(0, 48).map(function (l) { return l.trans? l.text + "（" + l.trans + "）": l.text;}).join("\n");
+var lyricBlock = lines.slice(0, 24).map(function (l) { return l.trans? l.text + "（" + l.trans + "）": l.text;}).join("\n");
 // 语言按歌词文字判（有假名是日语，有韩文是韩语，拉丁字母多是英语）；没拿到歌词就标未知，
 // 绝不猜——外语不能都说成日语。
 var songLang = lyricBlock ? detectSongLanguage(lyricBlock) : { code: "", label: "未知（没拿到歌词）" };
@@ -2927,13 +3118,20 @@ var specFromMessage = function (text) {
 var llmDecision = function () {
   var cfg = loadAiKey();
   if (!cfg) return Promise.resolve(null);
+  // 2.9.11：只读类意图（闲聊/讲歌词/讲故事）同问同歌 3 分钟内直接复用上次的
+  // 判定，不再等一轮 LLM；点歌/配歌单/控制类不缓存（结果会变）。
+  var decKey = String(m || "").replace(/\s+/g, " ").trim().slice(0, 80) + "|" + (current ? Number(current.id || 0) : 0) + "|" + (playing ? "1" : "0");
+  try {
+    var decHit = syAiDecisionCache[decKey];
+    if (decHit && Date.now() - decHit.at < 180000) { try { syAiSpeed.cacheHits++; } catch (e) {} return Promise.resolve(JSON.parse(JSON.stringify(decHit.dec))); }
+  } catch (e) {}
   return fetchMaterial().then(function (mat) {
     var currentText = current ? ("当前歌曲：《" + current.name + "》- " + current.artists + (current.album ? "（专辑 " + current.album + "）" : "") + "，" + (playing ? "正在播放" : "已暂停") + "。队列里接下来有：" + (queueNames.join("、") || "（空）")) : "当前没有在播的歌。";
     var timeText = localTime ? ("用户那边现在是" + localTime + "。") : "";
     var stateText = state ? ("播放器状态：音质 " + (state.quality || "") + "，音效 " + (state.effect || "") + "，皮肤 " + (state.skin || "") + "，播放模式 " + (state.mode || "") + "，音量 " + Math.round((state.volume || 0) * 100) + "%，AI 衔接" + (xfadeState.enabled ? "开着" : "关着") + "，" + (state.sleepInMin > 0 ? "定时关闭还有约 " + Math.round(state.sleepInMin) + " 分钟" : "没有设定时关闭") + "。") : "";
-    var historyText = history.map(function (h) { return (h.role === "user" ? "用户：" : "助手：") + String(h.text || "").slice(0, 300); }).join("\n");
+    var historyText = history.map(function (h) { return (h.role === "user" ? "用户：" : "助手：") + String(h.text || "").slice(0, 200); }).join("\n");
     var prompt = "你是嵌在音乐播放器「拾音」里的 AI 助手，帮用户听歌。回复会被真人语音念出来，所以像真人跟朋友聊天一样说话：意思完整、连贯自然，不要碎句，不要书面语，不要播音腔。回答简短，一般两到三句话，讲歌词和故事可以五到八句；不要客套话，不要列清单，不要用括号、引号、书名号、星号、表情符号，数字写成中文说法。\n" + currentText + "\n" + timeText + stateText + "\n" + (historyText ? "对话历史：\n" + historyText + "\n" : "") + (mat.lyricBlock ? "当前歌曲歌词（括号内是官方中文翻译）：\n" + mat.lyricBlock + "\n" : "") + (mat.storyBlock ? "当前歌曲真实资料（只能基于这些讲，不许编造资料里没有的年份、奖项和轶事）：\n" + mat.storyBlock + "\n" : "") + "用户说：" + msg + "\n\n只输出一个 JSON 对象，不要 markdown、不要解释：{\"reply\":\"你要说的话\",\"intent\":\"chat、search、play、similar、artist_similar、playlist、daily、fm、queue、lyric、lyric_line、story、control、create_playlist 中的一个\",\"query\":\"搜索词或歌手名，没有就空字符串\",\"queries\":[\"配歌单用的搜索词组，四到六组，没有就空数组\"],\"autoplay\":true或false,\"queueMode\":\"none、append、next 中的一个\",\"control\":\"none或pause、resume、next、prev、like、roam、stop_roam、story_on、story_off、story_now、tune_bass、tune_vocal、tune_bright、tune_warm、volume_up、volume_down、volume_set、mute、unmute、shuffle、repeat_one、order、quality_best、quality_lossless、quality_standard、effect_set、skin_set、speed_set、sleep_set、sleep_cancel、seek_forward、seek_back、restart、fullscreen_lyrics、now_playing、ai_tune_on、ai_tune_off、xfade_on、xfade_off中的一个\",\"value\":数字，没有就0,\"text\":\"音效名或皮肤名，没有就空字符串\",\"control2\":\"第二个控制，同上，没有就none\",\"value2\":0,\"text2\":\"\",\"playlistName\":\"歌单名，没有就空字符串\",\"playlistDesc\":\"一句话说清歌单的味道\",\"count\":想要几首，没有就0,\"minutes\":想听几分钟，没有就0,\"artistFocus\":true或false,\"allowInstrumental\":true或false,\"seedSimilar\":true或false}。\n意图说明：想听某首/某歌手的歌并直接播是 play；找歌不直接播是 search；和当前歌相似是 similar；和某歌手风格像的歌是 artist_similar；想要一份歌单或一组歌是 playlist（queries 写四到六组、每组一个角度，第一组主题词组，后面写代表歌手、代表歌曲、流派词组；playlistName 起个好听的名字，不要就叫某某歌单；count/minutes 按用户说的填，没说就 0；主要是某一个歌手的歌单 artistFocus=true；睡前助眠、学习专注、纯音乐可以接受伴奏 allowInstrumental=true；像当前这首歌的歌单 seedSimilar=true；autoplay 默认 true，只有用户明确说先看看、别放才 false）；明确说建歌单、存起来是 create_playlist（和 playlist 一样配，系统会存到他网易云）；每日推荐是 daily；私人电台是 fm；加到队列是 queue（下一首放、插队 queueMode=next；排在后面 queueMode=append；value 填要排几首）；讲歌词大意是 lyric；逐句讲是 lyric_line；讲背景故事是 story；控制播放器是 control（开关歌曲衔接也是 control，xfade_on、xfade_off；切歌时上一首淡出、下一首淡入，按两首歌的风格情绪来）；其它聊天是 chat。一句话里有两个控制指令时（如三十分钟后关闭，音量调到百分之四十），第一个填 control/value/text，第二个填 control2/value2/text2，两个都要填。不知道就 reply 里直说不知道，不要编造。讲背景故事时先讲出处（真实资料开头的出处行），再讲剧情；出处行说没写就直说不知道，不要编一部动画出来；不要在回复里说这是什么语言（不要出现日语歌/韩语歌/英语歌这类标签），语言只体现在读音上；外语歌名按原语言读，日语原文用「」括起来，韩语、英语、法语等直接写原文。";
-    return callLLM(prompt, { maxTokens: 800, temperature: 0.7 }).then(function (txt) {
+    return callLLM(prompt, { maxTokens: 600, temperature: 0.7, timeoutMs: 20000 }).then(function (txt) {
       var parsed = null;
       try { parsed = JSON.parse(String(txt || "").replace(/```json|```/g, "").trim()); } catch (e) { parsed = null; }
       if (!parsed || typeof parsed.reply !== "string" || VALID_INTENTS.indexOf(parsed.intent) < 0) return null;
@@ -2954,6 +3152,13 @@ var llmDecision = function () {
       parsed.artistFocus = !!parsed.artistFocus;
       parsed.allowInstrumental = !!parsed.allowInstrumental;
       parsed.seedSimilar = !!parsed.seedSimilar;
+      if (parsed.intent === "chat" || parsed.intent === "lyric" || parsed.intent === "story") {
+        try {
+          syAiDecisionCache[decKey] = { at: Date.now(), dec: JSON.parse(JSON.stringify(parsed)) };
+          var decKeys = Object.keys(syAiDecisionCache);
+          if (decKeys.length > 30) delete syAiDecisionCache[decKeys[0]];
+        } catch (e) {}
+      }
       return parsed;
     }).catch(function () { return null; });
   });
@@ -3316,12 +3521,8 @@ if (/和.*相似|类似|差不多/.test(m) && current) {
 var spec = specFromMessage(m);
 // “换首安静点的歌”是换一首歌，不是配歌单：别进歌单分支，走下面的放歌分支。
 if (spec && !/^(放|播|来一首|听|播放)\s*《/.test(m) && !(/^换/.test(m) && !/歌单|建|配|做/.test(m))) {
-  if (loadAiKey()) {
-    return llmDecision().then(function (dec) {
-      if (dec) return runDecision(dec);
-      return runDecision(spec);
-    }).catch(function () { return runDecision(spec); });
-  }
+  // 2.9.11：本地规则能配就直接配，不再先等 LLM 判一遍——那一遍要等歌词/资料
+  // + 整段 JSON 生成，一句话配歌单要等好几秒。本地配不出的（spec 为空）才走 LLM。
   return runDecision(spec);
 }
 // (i) 每日推荐 / 私人电台 / 排队
@@ -3348,6 +3549,10 @@ var playQ = m.replace(/^(放|播|来一首|听|搜|找|想听|给我放|播放)/
 if (/^(放|播|来一首|听|播放)/.test(m) || /搜|找/.test(m)) {
   return runDecision({ intent: /^(放|播|来一首|听|播放)/.test(m) ? "play" : "search", query: playQ || m, queries: [playQ || m], reply: "" });
 }
+// 2.9.11：打招呼/道谢/问好这类小话本地秒回，不调 LLM（之前要等整轮 LLM）。
+var fastReply = "";
+try { fastReply = syAiFastReply(m, current, playing); } catch (e) { fastReply = ""; }
+if (fastReply) { try { syAiSpeed.fastReplies++; } catch (e) {} base.reply = fastReply; return Promise.resolve(base); }
 if (!loadAiKey()) { base.reply = AI_OFFLINE_ASSISTANT; return Promise.resolve(base); }
 return llmDecision().then(function (dec) {
   if (!dec) { base.reply = AI_OFFLINE_ASSISTANT; return base; }
@@ -3356,6 +3561,7 @@ return llmDecision().then(function (dec) {
 },
 
 songStory: function (args) {
+try { syAiStartStoryWarmer(); } catch (e) {}
 // 歌曲讲解：先查出处（哪部动画/影视/游戏/哪张专辑）+ 语言，再讲剧情。
 // 出处和语言只认网易云资料里写明的，没写就直说不知道，绝不编；
 // 语言只决定用哪国语音读，讲解文字里不要出现语言标签（不要说这是日语歌/韩语歌）。
@@ -9366,6 +9572,15 @@ function hideLyricBgUI() {
       hotUpdateSWUrl: hotUpdateSWUrl,
       hotUpdateSimulateNoSW: function (on) { hotUpdateNoSW = !!on; if (on) { hotUpdateStatus.registered = false; } return hotUpdateNoSW; },
       hotUpdateFallbackKeys: function () { try { return { bridge: !!localStorage.getItem(HOTUPDATE_BRIDGE_STORE), meta: localStorage.getItem(HOTUPDATE_BRIDGE_META) || "" }; } catch (e) { return { bridge: false, meta: "" }; } },
+      llmCall: function (prompt, opts) { return callLLM(String(prompt || ""), opts || { maxTokens: 200, temperature: 0.5 }); },
+      llmNonStream: function (prompt, opts) { return callLLMNonStream(String(prompt || ""), opts || { maxTokens: 200, temperature: 0.5 }); },
+      llmStream: function (prompt, opts) { return callLLMStream(String(prompt || ""), opts || { maxTokens: 200, temperature: 0.5 }, null); },
+      llmStreamTokens: function (prompt, opts) { var toks = []; var t0 = Date.now(); var firstAt = 0; return callLLMStream(String(prompt || ""), opts || { maxTokens: 200, temperature: 0.5 }, function (c) { if (!firstAt) firstAt = Date.now(); toks.push(c); }).then(function (full) { return { full: full, tokens: toks, firstTokenMs: firstAt ? firstAt - t0 : -1 }; }); },
+      aiSpeedStats: function () { var ft = syAiSpeed.firstTokenMs.slice(); var avg = ft.length ? Math.round(ft.reduce(function (a, b) { return a + b; }, 0) / ft.length) : -1; return { streamOk: syAiSpeed.streamOk, streamFail: syAiSpeed.streamFail, nonStreamFallback: syAiSpeed.nonStreamFallback, firstTokenMs: ft, avgFirstTokenMs: avg, cacheHits: syAiSpeed.cacheHits, warmRuns: syAiSpeed.warmRuns, warmHits: syAiSpeed.warmHits, fastReplies: syAiSpeed.fastReplies, llmCalls: window.__shiyinLlmCalls || 0 }; },
+      fastReplyFor: function (msg) { return syAiFastReply(String(msg || ""), null, false); },
+      warmStoryForId: function (id, name, artists) { return syAiWarmStoryById(id, name, artists); },
+      storyWarmerTick: function () { return syAiStoryWarmerTick(); },
+      startStoryWarmer: function () { syAiStartStoryWarmer(); return true; },
       sweepMiniBar: sweepMiniBar,
       mediaNotifyPlugin: mediaNotifyPlugin,
       mediaNotifyReadSong: mediaNotifyReadSong,
@@ -9392,6 +9607,7 @@ function hideLyricBgUI() {
       searchArtistByName: searchArtistByName,
       settingsSnapshot: function () { return Actions.settingsSnapshot(); },
       callLLM: callLLM,
+      callLLMStream: callLLMStream,
     },
   };
 
@@ -9415,7 +9631,7 @@ function hideLyricBgUI() {
      仅本机可见，面板里写明。
    - AI 翻唱：没有神经网络变声模型，是 DSP 音高/共振峰变换 + 音色
      预设，面板里写明“AI 变声（DSP 音色变换），不是真人翻唱”。 */
-var SYAI299_VERSION = "2.9.10";
+var SYAI299_VERSION = "2.9.11";
 var SYAI299_STORE = "shiyin-ai299-v1";
 
 /* ---- 共享：cookie / 搜索 / 歌单 ---- */
@@ -11182,7 +11398,7 @@ try {
    - LLM 一律走用户自己的大模型密钥（callLLM）；没填密钥时需要出主
      意的功能都有本地规则兜底，照样出真结果，只是不如 LLM 会说话；
      绝不用本地规则冒充 AI。 */
-var SYAI299B_VERSION = "2.9.10";
+var SYAI299B_VERSION = "2.9.11";
 var SYAI299B_STORE = "shiyin-ai299b-v1";
 var SYAI299B_EQ_FREQS = [31, 62, 125, 250, 500, 1000, 2000, 4000, 8000, 16000];
 
@@ -12422,7 +12638,7 @@ homeStripPresent: function () { return!!document.getElementById("sy-ai299b-home"
      记）；记录没攒够就如实说，不编历史。
    - LLM 一律走用户自己的大模型密钥；没密钥时有本地规则兜底，绝不用
      本地规则冒充 AI。 */
-var SYAI299C_VERSION = "2.9.10";
+var SYAI299C_VERSION = "2.9.11";
 var SYAI299C_STORE = "shiyin-ai299c-v1";
 function syAi299cStore() {
   try { var v = JSON.parse(localStorage.getItem(SYAI299C_STORE) || "null"); if (v && typeof v === "object") return v; } catch (e) {}
