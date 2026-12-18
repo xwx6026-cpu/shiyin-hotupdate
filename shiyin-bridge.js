@@ -98,7 +98,7 @@
     });
   }
 
-  var BRIDGE_VERSION = "2.9.15";
+  var BRIDGE_VERSION = "2.9.16";
   // 2.9.3 的教训：APK 里打了旧网关（缺 /tts、/llm、/weapi），桥接层以为网关是好的，
   // 结果 AI 不会说话、相似歌手也坏了，探针还查不出来（探针测的是 Linux 网关）。
   // 从 2.9.4 起，桥接层读网关的 /ping 版本，低于这个数就明说版本太旧。
@@ -9791,14 +9791,14 @@ function hideLyricBgUI() {
         chip: function () { var c = document.getElementById("sy-ai-skin-chip"); return c ? { text: c.textContent, dot: (c.querySelector("span") || {}).style ? c.querySelector("span").style.background : "" } : null; },
         chipFn: syAiSkinChip,
         gradient: function () { var ov = document.getElementById("sy-probe-overlay"); return ov ? ov.style.backgroundImage : ""; },
-        liveState: function () { return { songKey: syAiLyricLive.songKey, mood: syAiLyricLive.mood, section: syAiLyricLive.section, idx: syAiLyricLive.idx, cand: syAiLyricLive.cand, candN: syAiLyricLive.candN, moods: syAiLyricLive.moods.slice(), chorus: syAiLyricLive.chorus.slice() }; },
+        liveState: function () { return { songKey: syAiLyricLive.songKey, mood: syAiLyricLive.mood, section: syAiLyricLive.section, idx: syAiLyricLive.idx, moods: syAiLyricLive.moods.slice(), chorus: syAiLyricLive.chorus.slice() }; },
         liveTick: syAiLyricLiveTick,
         lineScore: syAiLyricLineScore,
         lineMoods: syAiLyricLineMoods,
         domLines: syAiLyricDomLines,
         applyLive: syAiLyricApplyLive,
         liveText: syAiLyricLiveText,
-        resetLive: function () { syAiLyricLive.songKey = ""; syAiLyricLive.moods = []; syAiLyricLive.chorus = []; syAiLyricLive.idx = -1; syAiLyricLive.mood = ""; syAiLyricLive.section = ""; syAiLyricLive.cand = ""; syAiLyricLive.candN = 0; return true; },
+        resetLive: function () { syAiLyricLive.songKey = ""; syAiLyricLive.moods = []; syAiLyricLive.chorus = []; syAiLyricLive.idx = -1; syAiLyricLive.mood = ""; syAiLyricLive.section = ""; return true; },
         reset: function () { try { syAiSkinState.mood = ""; syAiSkinState.songKey = ""; syAiSkinState.llmTriedFor = ""; localStorage.removeItem(SYAI_SKIN_CACHE); } catch (e) {} return true; },
       },
       syAiBold: {
@@ -9949,7 +9949,7 @@ function hideLyricBgUI() {
      仅本机可见，面板里写明。
    - AI 翻唱：没有神经网络变声模型，是 DSP 音高/共振峰变换 + 音色
      预设，面板里写明“AI 变声（DSP 音色变换），不是真人翻唱”。 */
-var SYAI299_VERSION = "2.9.15";
+var SYAI299_VERSION = "2.9.16";
 var SYAI299_STORE = "shiyin-ai299-v1";
 
 /* ---- 共享：cookie / 搜索 / 歌单 ---- */
@@ -11717,7 +11717,7 @@ try {
    - LLM 一律走用户自己的大模型密钥（callLLM）；没填密钥时需要出主
      意的功能都有本地规则兜底，照样出真结果，只是不如 LLM 会说话；
      绝不用本地规则冒充 AI。 */
-var SYAI299B_VERSION = "2.9.15";
+var SYAI299B_VERSION = "2.9.16";
 var SYAI299B_STORE = "shiyin-ai299b-v1";
 var SYAI299B_EQ_FREQS = [31, 62, 125, 250, 500, 1000, 2000, 4000, 8000, 16000];
 
@@ -12957,7 +12957,7 @@ homeStripPresent: function () { return!!document.getElementById("sy-ai299b-home"
      记）；记录没攒够就如实说，不编历史。
    - LLM 一律走用户自己的大模型密钥；没密钥时有本地规则兜底，绝不用
      本地规则冒充 AI。 */
-var SYAI299C_VERSION = "2.9.15";
+var SYAI299C_VERSION = "2.9.16";
 var SYAI299C_STORE = "shiyin-ai299c-v1";
 function syAi299cStore() {
   try { var v = JSON.parse(localStorage.getItem(SYAI299C_STORE) || "null"); if (v && typeof v === "object") return v; } catch (e) {}
@@ -14627,11 +14627,16 @@ function syAiSkinApply(mood, songKey, source) {
 // 2.9.15 AI 歌词实时随机应变（用户 2026-12-18 11:16：“为什么感觉 AI 歌词就
 // 只有一种啊”“感觉它不会有变化呢”“是实时的随机应变”）。
 // 根因见 build-bridge2915.py 头注释。做法：逐行判情绪 + 副歌检测 + 每 800ms
-// 跟当前行；弱信号两拍确认、强信号立刻换；只变呈现，歌词文字、逐字对齐、
-// 翻译、held-note 封顶 1.24x 都不动；皮肤背景还是整首歌的情绪。
+// 跟当前行；只变呈现，歌词文字、逐字对齐、翻译、held-note 封顶 1.24x 都不动；
+// 皮肤背景还是整首歌的情绪。
+// 2.9.16 大幅收敛（用户 2026-12-18：“还是太逆天了”）：2.9.15 每行强信号立刻
+// 换、字号颜色动效满幅跳，看着就乱。改成：一个段落内样式完全不变，情绪只记
+// 在状态里（设置卡“现在这行”那行字）；只有主歌<->副歌切换时字号轻轻变 1px，
+// 颜色、高亮、光晕、动效、字重、行距、字距一律不动；过渡拉到 .8s。先保证歌词
+// 看着正常、舒服，再谈变化。确认/停留机制随之拿掉——段落是算好的结构事实。
 // 没动：播放、听歌、音质、音效、EQ、歌词来源（智能匹配只用网易云歌词）、
 // 登录、网关 1.0.7、bundle、sw.js、热更新地址。
-var syAiLyricLive = { songKey: "", moods: [], chorus: [], idx: -1, mood: "", section: "", cand: "", candN: 0 };
+var syAiLyricLive = { songKey: "", moods: [], chorus: [], idx: -1, mood: "", section: "" };
 // 纯函数：单行歌词文本 -> { mood, score }。没命中任何关键词就回 mood ""。
 function syAiLyricLineScore(text) {
   try {
@@ -14687,33 +14692,28 @@ function syAiLyricDomLines() {
     return { lines: lines, active: active };
   } catch (e) { return { lines: [], active: -1 }; }
 }
-// 行级样式：和整首歌的 syAiSkinApply 用同一套 CSS 变量，副歌字号 +1px、
-// 字重跟着情绪走；html 上再挂 sy-ai-lyric-live-<mood> 和 sy-ai-lyric-chorus。
-// 皮肤背景不动（背景还是整首歌的情绪）。
+// 行级样式（2.9.16 大幅收敛）：一个段落内样式不变，只有主歌<->副歌切换时
+// 字号轻轻变 1px（副歌 +1px，主歌回到整首歌的字号）。颜色、高亮、光晕、
+// 动效、字重、行距、字距一律不动——都留在整首歌的样式上；情绪只记在状态里
+// （设置卡“现在这行”那行字），不驱动任何视觉变化；也不挂 live 情绪类和
+// 副歌类（不然 CSS 还会在副歌给当前行再 +2px）。歌词文字、逐字对齐、翻译、
+// held-note 封顶 1.24x 都不动；皮肤背景不动。
 function syAiLyricApplyLive(mood, section) {
   try {
     if (!SYAI_SKIN_MOODS[mood]) mood = "gentle";
-    var def = SYAI_SKIN_MOODS[mood];
+    var baseDef = SYAI_SKIN_MOODS[syAiSkinState.mood || "gentle"] || SYAI_SKIN_MOODS.gentle;
+    var baseSize = baseDef.size, baseWeight = baseDef.weight || 600;
     var html = document.documentElement;
-    SYAI_SKIN_ORDER.forEach(function (m) { html.classList.remove("sy-ai-lyric-live-" + m); });
-    html.classList.add("sy-ai-lyric-live-" + mood);
-    if (section === "chorus") html.classList.add("sy-ai-lyric-chorus");
-    else html.classList.remove("sy-ai-lyric-chorus");
-    html.style.setProperty("--sy-lyric-size", (def.size + (section === "chorus" ? 1 : 0)) + "px");
-    html.style.setProperty("--sy-lyric-lh", String(def.lh));
-    html.style.setProperty("--sy-lyric-ls", def.ls);
-    html.style.setProperty("--sy-lyric-hl", def.hl);
-    html.style.setProperty("--sy-lyric-glow", def.glow);
-    html.style.setProperty("--sy-lyric-anim", def.anim);
-    html.style.setProperty("--sy-lyric-accent", def.accent);
-    html.style.setProperty("--sy-lyric-weight", String(def.weight || 600));
+    html.style.setProperty("--sy-lyric-size", (baseSize + (section === "chorus" ? 1 : 0)) + "px");
+    // 字重也留在整首歌上（2.9.15 里它只由行级样式写，歌级样式不写它；这里不写
+    // 的话变量会空掉，渲染靠 600 兜底——看着一样，但变量得是实的）。
+    html.style.setProperty("--sy-lyric-weight", String(baseWeight));
     syAiLyricLive.mood = mood; syAiLyricLive.section = section || "verse";
     try { refreshAiSkinCard(); } catch (e2) {}
     return mood;
   } catch (e) { return ""; }
 }
-// 每 800ms 跟当前行：情绪变了歌词样式跟着变。弱信号两拍确认，强信号立刻换，
-// 只变段落立刻换（只加粗加亮，不换情绪）。
+// 每 800ms 跟当前行：只记当前行的情绪和段落；视觉只在段落切换时轻轻变 1px。
 function syAiLyricLiveTick() {
   try {
     if (!syAiLyricOn()) return;
@@ -14726,7 +14726,7 @@ function syAiLyricLiveTick() {
       var dl0 = syAiLyricDomLines();
       var mm0 = syAiLyricLineMoods(dl0.lines, base);
       syAiLyricLive.songKey = key; syAiLyricLive.moods = mm0.moods; syAiLyricLive.chorus = mm0.chorus;
-      syAiLyricLive.idx = -1; syAiLyricLive.mood = ""; syAiLyricLive.section = ""; syAiLyricLive.cand = ""; syAiLyricLive.candN = 0;
+      syAiLyricLive.idx = -1; syAiLyricLive.mood = ""; syAiLyricLive.section = "";
     }
     var dl = syAiLyricDomLines();
     if (!dl.lines.length || dl.active < 0) return;
@@ -14738,30 +14738,16 @@ function syAiLyricLiveTick() {
     var sc = syAiLyricLineScore(dl.lines[idx]);
     var lineMood = sc.mood || base;
     var section = syAiLyricLive.chorus[idx] ? "chorus" : "verse";
-    var target = lineMood + "|" + section;
-    var cur = syAiLyricLive.mood ? (syAiLyricLive.mood + "|" + syAiLyricLive.section) : "";
-    if (target === cur) { syAiLyricLive.cand = ""; syAiLyricLive.candN = 0; syAiLyricLive.idx = idx; return; }
-    if (syAiLyricLive.mood && lineMood === syAiLyricLive.mood) {
-      syAiLyricLive.idx = idx;
+    // 2.9.16 大幅收敛：情绪只记下来（设置卡“现在这行”那行字），不驱动视觉；
+    // 一个段落内样式完全不变，只有主歌<->副歌切换时字号轻轻变 1px。
+    // 确认/停留机制不需要了——段落是整首歌算好的结构事实，不是猜的信号。
+    var sectionChanged = syAiLyricLive.section && syAiLyricLive.section !== section;
+    var first = !syAiLyricLive.mood;
+    syAiLyricLive.mood = lineMood; syAiLyricLive.section = section; syAiLyricLive.idx = idx;
+    if (first || sectionChanged) {
       syAiLyricApplyLive(lineMood, section);
-      syAiLyricLive.cand = ""; syAiLyricLive.candN = 0;
-      return;
-    }
-    if (sc.score >= 3) {
-      syAiLyricLive.idx = idx;
-      syAiLyricApplyLive(lineMood, section);
-      syAiLyricLive.cand = ""; syAiLyricLive.candN = 0;
-      return;
-    }
-    if (syAiLyricLive.cand === target) {
-      syAiLyricLive.candN++;
-      if (syAiLyricLive.candN >= 2) {
-        syAiLyricLive.idx = idx;
-        syAiLyricApplyLive(lineMood, section);
-        syAiLyricLive.cand = ""; syAiLyricLive.candN = 0;
-      }
     } else {
-      syAiLyricLive.cand = target; syAiLyricLive.candN = 1;
+      try { refreshAiSkinCard(); } catch (eC) {}
     }
   } catch (e) {}
 }
@@ -14782,7 +14768,7 @@ function syAiSkinClearLyric() {
     SYAI_SKIN_ORDER.forEach(function (m) { html.classList.remove("sy-ai-lyric-" + m); html.classList.remove("sy-ai-lyric-live-" + m); });
     html.classList.remove("sy-ai-lyric-chorus");
     ["--sy-lyric-size", "--sy-lyric-lh", "--sy-lyric-ls", "--sy-lyric-hl", "--sy-lyric-glow", "--sy-lyric-anim", "--sy-lyric-accent", "--sy-lyric-weight"].forEach(function (v) { html.style.removeProperty(v); });
-    syAiLyricLive.mood = ""; syAiLyricLive.section = ""; syAiLyricLive.idx = -1; syAiLyricLive.cand = ""; syAiLyricLive.candN = 0;
+    syAiLyricLive.mood = ""; syAiLyricLive.section = ""; syAiLyricLive.idx = -1;
   } catch (e) {}
 }
 // 只清背景渐变（关 AI 皮肤时）：清掉后回到封面取色底。
@@ -14799,8 +14785,14 @@ function syAiSkinClearBg() {
     try { syPolish.key = ""; syPolish.url = ""; syPolishTick(); } catch (e4) {}
   } catch (e) {}
 }
-// 右上角小牌子：AI 皮肤开着时一直挂在播放页/全屏歌词右上角，写着当前情绪，
-// 颜色跟着情绪走；关了就摘掉。开和关的区别一眼可见。
+// 右上角小牌子：AI 皮肤开着时一直挂着，写着当前情绪，颜色跟着情绪走；
+// 关了就摘掉。开和关的区别一眼可见。
+// 2.9.16（用户 2026-12-18 实机截图 halyosy《Connecting》）：以前牌子是
+// absolute top:10px right:12px 钉在 overlay 根上，正好盖住全屏歌词顶部那行
+// 右边的“AI 翻译开”——牌子盖住了翻译开关的文字。现在改成停进顶部那行里：
+// 全屏歌词顶部那行（.lyrics-in .np-col-lyrics > div:first-child，右边就是
+// “AI 翻译开”和收起按钮）是 flex 行，牌子作为行内元素排在最后面，左右都
+// 有间距，两个谁也盖不住谁；播放页（没有这行）才沿用以前的右上角绝对定位。
 function syAiSkinChip(mood) {
   try {
     var old = document.getElementById("sy-ai-skin-chip");
@@ -14812,9 +14804,29 @@ function syAiSkinChip(mood) {
     if (!root) return null;
     var chip = document.createElement("div");
     chip.id = "sy-ai-skin-chip";
-    chip.style.cssText = "position:absolute;top:10px;right:12px;z-index:30;display:flex;align-items:center;gap:6px;padding:5px 10px;border-radius:999px;background:rgba(0,0,0,.38);color:#fff;font-size:12px;font-weight:700;pointer-events:none;";
-    chip.innerHTML = '<span style="width:9px;height:9px;border-radius:50%;background:' + def.accent + ';display:block;box-shadow:0 0 8px ' + def.accent + '"></span><span>AI 皮肤 · ' + def.label + '</span>';
-    root.appendChild(chip);
+    var dotHtml = '<span style="width:9px;height:9px;border-radius:50%;background:' + def.accent + ';display:block;box-shadow:0 0 8px ' + def.accent + '"></span><span>AI 皮肤 · ' + def.label + '</span>';
+    // 全屏歌词：停进顶部那行里（flex 行内元素，排在“AI 翻译开”和收起按钮
+    // 后面），不悬空、不盖字；行不是 flex 时不硬塞，走下面的绝对定位兜底。
+    var header = null;
+    try { header = root.querySelector(".np-col-lyrics > div:first-child"); } catch (e2) {}
+    var docked = false;
+    if (header) {
+      try {
+        var disp = "";
+        try { disp = (window.getComputedStyle(header).display || ""); } catch (e3) {}
+        if (disp.indexOf("flex") >= 0) {
+          chip.style.cssText = "position:static;flex-shrink:0;align-self:center;display:flex;align-items:center;gap:6px;padding:5px 10px;margin-left:10px;border-radius:999px;background:rgba(0,0,0,.38);color:#fff;font-size:12px;font-weight:700;pointer-events:none;white-space:nowrap;";
+          chip.innerHTML = dotHtml;
+          header.appendChild(chip);
+          docked = true;
+        }
+      } catch (e4) {}
+    }
+    if (!docked) {
+      chip.style.cssText = "position:absolute;top:10px;right:12px;z-index:30;display:flex;align-items:center;gap:6px;padding:5px 10px;border-radius:999px;background:rgba(0,0,0,.38);color:#fff;font-size:12px;font-weight:700;pointer-events:none;";
+      chip.innerHTML = dotHtml;
+      root.appendChild(chip);
+    }
     return chip;
   } catch (e) { return null; }
 }
@@ -14990,7 +15002,7 @@ function injectAiSkinStyle() {
     "html[class*=\"sy-ai-lyric-\"] .lyrics-in .lyric-line[data-active] .np-lyric-main{color:var(--sy-lyric-hl,#f6efe4) !important;text-shadow:0 0 22px var(--sy-lyric-glow,rgba(255,220,170,.22)) !important;animation:var(--sy-lyric-anim,none) !important}" +
     // 2.9.15 实时随机应变：当前行字重跟着情绪走，切换时平滑过渡（.45s），
     // 不是生硬一跳；副歌当前行再大 2px，一眼看出段落变了。
-    "html[class*=\"sy-ai-lyric-\"] .lyrics-in .lyric-line[data-active] .np-lyric-main{font-weight:var(--sy-lyric-weight,600) !important;transition:font-size .45s ease,color .45s ease,text-shadow .45s ease !important}" +
+    "html[class*=\"sy-ai-lyric-\"] .lyrics-in .lyric-line[data-active] .np-lyric-main{font-weight:var(--sy-lyric-weight,600) !important;transition:font-size .8s ease,color .8s ease,text-shadow .8s ease !important}" +
     "html.sy-ai-lyric-chorus .lyrics-in .lyric-line[data-active] .np-lyric-main{font-size:calc(var(--sy-lyric-size,17px) + 2px) !important}" +
     // 各情绪的当前行动效（只动当前行，逐字 span 不动，不碰对齐/held-note）。
     "@keyframes sy-ai-lyr-gentle{from{opacity:0;transform:translateY(4px)}to{opacity:1;transform:translateY(0)}}" +
