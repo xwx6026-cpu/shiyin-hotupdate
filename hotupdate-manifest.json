@@ -1,1 +1,1 @@
-{"files": [{"path": "shiyin-bridge.js", "sha256": "db9c9d4dcf5f8d1e528e104e22cf491bd89d55926ed155ce07d81922b3edabf6", "url": "https://raw.githubusercontent.com/xwx6026-cpu/shiyin-hotupdate/main/shiyin-bridge.js"}], "notes": "2.9.11: AI speed - streaming first token, local fast replies, intent cache, next-song pre-warm", "version": "2.9.11"}
+{"version": "2.9.12", "files": [{"path": "shiyin-bridge.js", "url": "https://raw.githubusercontent.com/xwx6026-cpu/shiyin-hotupdate/main/shiyin-bridge.js", "sha256": "4ed918289c042eef8e50c4664b44ec29d14efa6642bd34668207ffb9829dba9c"}]}
