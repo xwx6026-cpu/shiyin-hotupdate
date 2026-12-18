@@ -98,7 +98,7 @@
     });
   }
 
-  var BRIDGE_VERSION = "2.9.11";
+  var BRIDGE_VERSION = "2.9.12";
   // 2.9.3 的教训：APK 里打了旧网关（缺 /tts、/llm、/weapi），桥接层以为网关是好的，
   // 结果 AI 不会说话、相似歌手也坏了，探针还查不出来（探针测的是 Linux 网关）。
   // 从 2.9.4 起，桥接层读网关的 /ping 版本，低于这个数就明说版本太旧。
@@ -781,13 +781,24 @@
 
   var memCache = new Map();
   var memCacheStale = new Map();
+  // 2.9.12 内存：两个缓存以前无上限，切歌/搜索久了越长越大。超过 200 条
+  // 就删最老的一批（Map 按插入顺序，先进先出），正在播的歌不受影响。
+  function syMemCachePut(map, key, val, cap) {
+    try {
+      map.set(key, val);
+      if (map.size > (cap || 200)) {
+        var n = 0;
+        map.forEach(function (_v, k) { if (n++ < 20) map.delete(k); });
+      }
+    } catch (e) { try { map.set(key, val); } catch (e2) {} }
+  }
   function cached(key, ttlMs, fn) {
     var hit = memCache.get(key);
     var now = Date.now();
     if (hit && now - hit.at < ttlMs) return Promise.resolve(hit.value);
     var p = fn().then(function (v) {
-      memCache.set(key, { at: Date.now(), value: v });
-      memCacheStale.set(key, v);
+      syMemCachePut(memCache, key, { at: Date.now(), value: v });
+      syMemCachePut(memCacheStale, key, v);
       return v;
     }).catch(function (e) {
       memCache.delete(key);
@@ -796,10 +807,10 @@
       }
       throw e;
     });
-    memCache.set(key, { at: now, value: p });
+    syMemCachePut(memCache, key, { at: now, value: p });
     // 失败的 in-flight 不缓存：上面 catch 已删；成功值是 promise，取用时 await。
     return p.then(function (v) {
-      memCache.set(key, { at: Date.now(), value: v });
+      syMemCachePut(memCache, key, { at: Date.now(), value: v });
       return v;
     });
   }
@@ -2776,8 +2787,8 @@ qs = qs.slice(0, 6);
 if (!qs.length) return Promise.resolve([]);
 var extraExclude = new Set(opts.extraExclude || []);
 var junk = opts.allowInstrumental
-? /伴奏|karaoke|卡拉OK|铃声|试听片段|片段版|雨声|白噪音|白噪声|Rain Sounds|rain sounds|빗소리|Rain\s*\d/i
-: /伴奏|karaoke|卡拉OK|铃声|试听片段|片段版|纯音乐版|钢琴版|八音盒|轻音乐版|钢琴曲版|雨声|白噪音|白噪声|Rain Sounds|rain sounds|빗소리|Rain\s*\d/i;
+? /伴奏|karaoke|卡拉OK|铃声|试听片段|片段版|雨声|白噪音|白噪声|Rain Sounds|rain sounds|빗소리|Rain\s*\d|睡前故事|有声|童话|相声|评书|电台剧|广播剧|故事汇|哄睡故事|儿童故事/i
+: /伴奏|karaoke|卡拉OK|铃声|试听片段|片段版|纯音乐版|钢琴版|八音盒|轻音乐版|钢琴曲版|雨声|白噪音|白噪声|Rain Sounds|rain sounds|빗소리|Rain\s*\d|睡前故事|有声|童话|相声|评书|电台剧|广播剧|故事汇|哄睡故事|儿童故事/i;
 var usable = function (song) {
 return song.id > 0 &&!song.grey &&!excludeSet.has(song.id) &&!extraExclude.has(song.id) &&!junk.test(song.name || "") &&
 (song.durationMs === 0 || (song.durationMs >= 60000 && song.durationMs <= 15 * 60000));
@@ -3120,7 +3131,7 @@ var llmDecision = function () {
   if (!cfg) return Promise.resolve(null);
   // 2.9.11：只读类意图（闲聊/讲歌词/讲故事）同问同歌 3 分钟内直接复用上次的
   // 判定，不再等一轮 LLM；点歌/配歌单/控制类不缓存（结果会变）。
-  var decKey = String(m || "").replace(/\s+/g, " ").trim().slice(0, 80) + "|" + (current ? Number(current.id || 0) : 0) + "|" + (playing ? "1" : "0");
+  var decKey = syAiNormKey(m) + "|" + (current ? Number(current.id || 0) : 0) + "|" + (playing ? "1" : "0");
   try {
     var decHit = syAiDecisionCache[decKey];
     if (decHit && Date.now() - decHit.at < 180000) { try { syAiSpeed.cacheHits++; } catch (e) {} return Promise.resolve(JSON.parse(JSON.stringify(decHit.dec))); }
@@ -3621,6 +3632,12 @@ var lines = lyricBlock ? lyricBlock.split("\n").filter(function (l) { return l &
 var base = sourceLine + "。";
 if (lines.length) base += "歌词里是这样唱的：" + lines.join("；") + "。";
 if (descShort) base += "歌手介绍里是这样写的：" + descShort;
+// 2.9.12 冷启动空正文：没出处、没歌词、没介绍时 base 只有 "。",
+// 看着就是空讲解。没素材就老实说没素材，绝不返回空正文。
+if (!base || base.replace(/[。；，、\s]/g, "").length < 4) base = "这首歌是《" + (args.name || "这首歌") + "》" + ((args.artists || "") ? "，" + args.artists + "唱的" : "") + "，资料里暂时没写更多，先听听歌词本身。";
+// 2.9.12：兜底讲解也进 24 小时缓存，不然下次点开又要重新等一轮 LLM
+//（探针：LLM 返回空文本时缓存里是空的）。
+try { localStorage.setItem(storyCacheKey, JSON.stringify({ t: Date.now(), story: base })); } catch (e) {}
 return { story: base, ready: true };
 };
 // 没密钥：先把查到的出处 + 歌词意思老实告诉用户，不编故事；语言标签不写进讲解文字，
@@ -3644,6 +3661,8 @@ var bannedStory = function (t) {
 return !t || t.length < 40 || /\u90a3\u90e8\u52a8\u753b|\u8fd9\u90e8\u5267|\u90a3\u90e8\u5267|\u63a5\u4e0b\u6765\u8fd9\u9996|\u5148\u542c\u542c\u770b|\u53cd\u6b63\u4f60\u5148/.test(t);
 };
 var storeStory = function (story) {
+// 2.9.12：空故事不进缓存，免得切歌时缓存命中一个空正文。
+if (!story || !String(story).trim()) return lyricFallback();
 try { story = String(story || "").slice(0, syLearnStoryCap()); } catch (e) {}
 try { localStorage.setItem(storyCacheKey, JSON.stringify({ t: Date.now(), story: story })); } catch (e) {}
 return { story: story, ready: true };
@@ -5834,6 +5853,7 @@ status: 422, headers: { "Content-Type": "application/json"},
   // 行是不是估出来的（真逐字行不会被压）：校准时记下来，长音判定用。
   var wordCalLineEst = {};
   var wordCalRafId = 0;
+  var wordCalRafTicks = 0;
   function wordCalEnabled() {
     try { var v = localStorage.getItem(WORDCAL_ENABLED_STORE); return v === null ? true : v === "1"; } catch (e) { return true; }
   }
@@ -6530,6 +6550,7 @@ status: 422, headers: { "Content-Type": "application/json"},
       var lastLive = 0;
       var loop = function () {
         wordCalRafId = requestAnimationFrame(loop);
+        try { wordCalRafTicks++; } catch (e) {}
         var now = 0;
         try { now = performance.now(); } catch (e) { now = Date.now(); }
         if (now - lastLive >= 100) {
@@ -7440,6 +7461,12 @@ function aiKaraokeResetForSong() { aiKaraokeHeld = {}; aiKaraokeLang = {}; aiKar
     setupDownloadSave();
     setupMediaNotify();
     setupBallHide();
+    // 2.9.12：新增观察器（倍速入口/更多菜单暗色/讲解卡自动收起）+ 全局
+    // 人话报错，启动时只注册，不跑重活。
+    try { setupSpeedUiObserver(); } catch (e) {}
+    try { setupSheetDarkWatch(); } catch (e) {}
+    try { setupStoryAutoCollapse(); } catch (e) {}
+    try { setupBridgeErrorToast(); } catch (e) {}
     hotUpdateRegister();
     restoreSleepTimer();
     // 2.9.4：AI 歌曲衔接巡视（1 秒一次，接上主 audio、淡尾巴）。
@@ -7447,7 +7474,9 @@ function aiKaraokeResetForSong() { aiKaraokeHeld = {}; aiKaraokeLang = {}; aiKar
     // 2.9.6：播放速度锁（倍速守门，见 setupRateGuard）。
     setupRateGuard();
     // 2.9.6：圣诞限定（每年 12 月自动来、12 月 26 日自动走）+ 歌词加项生效。
-    setupChristmas();
+    // 2.9.12 启动加速：圣诞装饰不堵首屏，800ms 后再挂（12 月 1–25 日
+    // 照常出现，只是晚 0.8 秒，不影响听歌）。
+ setTimeout(function () { try { setupChristmas();} catch (e) {}}, 800);
     applyLyricExtra();
     // 2.9.7：歌词背景底框清零——桥接层在 bundle 之前加载，先把存量
     // bgVeil/dim 清 0，bundle 读到的就是 0，不会再画底；之后每 1.5 秒
@@ -8678,10 +8707,192 @@ function hideLyricBgUI() {
     });
   } catch (e) {}
 }
-  function setupSettingsCards() {
+  // 2.9.12 全面优化 + bug 复查：新增的观察器与小工具（只注册、不跑重活）。
+ var sySpeedUiWatch = { lastSeen: 0, lastRun: 0, scans: 0};
+ var sySpeedUiScanTimer = null;
+ function sySpeedUiScan() {
+ try { sySpeedUiWatch.scans++; hideSpeedUI(); hideLyricBgUI();} catch (e) {}
+}
+ function sySpeedUiNote(node) {
+ try {
+ var t = (node && node.textContent) || "";
+ if (t.indexOf("播放速度") >= 0 || t.indexOf("歌词背景透明度") >= 0 || t.indexOf("歌词区加深") >= 0) {
+ sySpeedUiWatch.lastSeen = Date.now();
+ if (!sySpeedUiScanTimer) sySpeedUiScanTimer = setTimeout(function () { sySpeedUiScanTimer = null; sySpeedUiScan();}, 250);
+ return true;
+}
+} catch (e) {}
+ return false;
+}
+ function setupSpeedUiObserver() {
+ try {
+ if (!window.MutationObserver) return;
+ var ob = new MutationObserver(function (muts) {
+ try {
+ for (var i = 0; i < muts.length; i++) {
+ var m = muts[i];
+ for (var a = 0; a < m.addedNodes.length; a++) { if (m.addedNodes[a] && m.addedNodes[a].nodeType === 1) sySpeedUiNote(m.addedNodes[a]);}
+ for (var r = 0; r < m.removedNodes.length; r++) {
+ var rn = m.removedNodes[r];
+ if (rn && rn.nodeType === 1) { var t2 = rn.textContent || ""; if (t2.indexOf("播放速度") >= 0) sySpeedUiWatch.lastSeen = 0;}
+}
+}
+} catch (e) {}
+});
+ ob.observe(document.documentElement, { childList: true, subtree: true});
+} catch (e) {}
+}
+ // B1 更多菜单白底根因：主题类挂在歌词 overlay 根上，不在“更多操作”
+ // 弹窗的祖先链上，弹窗被 portal 挂到根节点时暗色规则匹配不到，白底
+ // 规则赢了。桥接层在弹窗打开时按实际底色判断，暗就给 <html> 挂
+ //.sy-sheet-dark（样式见 inject292Style 的 2.9.12 补丁）。
+ var sySheetDarkState = { on: false, checks: 0};
+ function sySheetDarkLum(rgb) {
+ try {
+ var m = String(rgb || "").match(/rgba?\(([^)]+)\)/);
+ if (!m) return null;
+ var p = m[1].split(",");
+ var r = +p[0], g = +p[1], b = +p[2];
+ return (0.299 * r + 0.587 * g + 0.114 * b) / 255;
+} catch (e) { return null;}
+}
+ function sySheetDarkApply() {
+ try {
+ var sh = document.querySelector('div[aria-label="更多操作"]');
+ if (!sh) { document.documentElement.classList.remove("sy-sheet-dark"); sySheetDarkState.on = false; return;}
+ sySheetDarkState.checks++;
+ // 先把类摘掉再量：类本身会把弹窗底色改暗，不摘就越量越暗，浅色
+ // 下也摘不下来（探针：浅色模式下类一直挂着）。
+ document.documentElement.classList.remove("sy-sheet-dark");
+ var lum = sySheetDarkLum(getComputedStyle(sh).backgroundColor);
+ if (lum == null) lum = sySheetDarkLum(getComputedStyle(document.body).backgroundColor);
+ // 弹窗本身半透明时算到的底色偏亮：再看 body 底色，两边有一个暗就算暗。
+ if (lum!= null && lum >= 0.5) {
+ var bl = sySheetDarkLum(getComputedStyle(document.body).backgroundColor);
+ if (bl!= null && bl < 0.35) lum = bl;
+}
+ var dark = lum!= null && lum < 0.4;
+ document.documentElement.classList.toggle("sy-sheet-dark", dark);
+ sySheetDarkState.on = dark;
+} catch (e) {}
+}
+ function setupSheetDarkWatch() {
+ try {
+ if (!window.MutationObserver) return;
+ var ob = new MutationObserver(function (muts) {
+ try {
+ for (var i = 0; i < muts.length; i++) {
+ var m = muts[i];
+ for (var a = 0; a < m.addedNodes.length; a++) {
+ var n = m.addedNodes[a];
+ if (n && n.nodeType === 1 && ((n.getAttribute && n.getAttribute("aria-label") === "更多操作") || (n.querySelector && n.querySelector('div[aria-label="更多操作"]')))) { setTimeout(sySheetDarkApply, 60); return;}
+}
+}
+} catch (e) {}
+});
+ ob.observe(document.documentElement, { childList: true, subtree: true});
+ setTimeout(sySheetDarkApply, 500);
+} catch (e) {}
+}
+ // B3 放歌时讲解卡自动弹出：bundle 在切歌时自动把讲解卡打开。桥接层
+ // 看到“收起讲解卡片”按钮出现时，如果最近 3 秒内用户没有亲手点过
+ // 讲/故事/讲解的按钮，就在 400ms 后替用户收起来；用户亲手点开的
+ // 讲解卡不动。
+ var syStoryCollapse = { on: true, collapsed: 0, lastAt: 0, lastExplicit: 0};
+ function setupStoryAutoCollapse() {
+ try {
+ document.addEventListener("click", function (ev) {
+ try {
+ var t = ev.target;
+ var b = t && t.closest? t.closest("button"): null;
+ var txt = ((b && (b.getAttribute("aria-label") || "")) + " " + (b? (b.textContent || ""): "")).trim();
+ if (/讲|故事|讲解/.test(txt)) syStoryCollapse.lastExplicit = Date.now();
+} catch (e) {}
+}, true);
+ if (!window.MutationObserver) return;
+ var ob = new MutationObserver(function (muts) {
+ try {
+ for (var i = 0; i < muts.length; i++) {
+ var m = muts[i];
+ for (var a = 0; a < m.addedNodes.length; a++) {
+ var n = m.addedNodes[a];
+ if (!n || n.nodeType!== 1) continue;
+ var btn = null;
+ if (n.getAttribute && n.getAttribute("aria-label") === "收起讲解卡片") btn = n;
+ else if (n.querySelector) btn = n.querySelector('button[aria-label="收起讲解卡片"]');
+ if (!btn) continue;
+ if (!syStoryCollapse.on) continue;
+ if (Date.now() - syStoryCollapse.lastExplicit < 3000) continue;
+ setTimeout(function () {
+ try {
+ var b2 = document.querySelector('button[aria-label="收起讲解卡片"]');
+ if (b2 && Date.now() - syStoryCollapse.lastExplicit >= 3000) {
+ b2.click();
+ syStoryCollapse.collapsed++;
+ syStoryCollapse.lastAt = Date.now();
+}
+} catch (e2) {}
+}, 400);
+ return;
+}
+}
+} catch (e) {}
+});
+ ob.observe(document.documentElement, { childList: true, subtree: true});
+} catch (e) {}
+}
+ // S1 人话报错：以前没有全局错误处理，出错静默失败。window 出错 /
+ // Promise 未处理拒绝都记下来，1 分钟内只弹一次人话提示，不刷屏。
+ var syBridgeErrors = [];
+ var syBridgeErrorLastToast = 0;
+ function syBridgeHumanError(msg) {
+ try {
+ var m = String((msg && (msg.message || msg)) || "");
+ syBridgeErrors.push({ at: Date.now(), msg: m.slice(0, 200)});
+ if (syBridgeErrors.length > 20) syBridgeErrors.shift();
+ if (Date.now() - syBridgeErrorLastToast < 60000) return;
+ syBridgeErrorLastToast = Date.now();
+ var human = "刚才有个小问题，已经记下来了，听歌不受影响";
+ if (/network|fetch|timeout|timed out|Failed to fetch|NetworkError/i.test(m)) human = "网络好像断了一下，正在重试，正在播的歌不受影响";
+ else if (/quota|storage/i.test(m)) human = "本地空间有点满，清理一下缓存就好，听歌不受影响";
+ try { if (window.__shiyinToast) window.__shiyinToast(human);} catch (e) {}
+} catch (e) {}
+}
+ function setupBridgeErrorToast() {
+ try {
+ window.addEventListener("error", function (e) { try { syBridgeHumanError(e && e.message);} catch (e2) {}});
+ window.addEventListener("unhandledrejection", function (e) { try { syBridgeHumanError(e && e.reason);} catch (e2) {}});
+} catch (e) {}
+}
+ // B4 判定缓存只对完全相同问题有效：把意思一样的说法归到同一个键。
+ // 只用于只读类意图（chat/lyric/story，见 llmDecision），点歌/控制
+ // 类不缓存，所以归一化不会把控制命令和闲聊混到一起。
+ function syAiNormKey(m) {
+ try {
+ var t = String(m || "").toLowerCase().replace(/[\s，。、；：！？·“”‘’「」『』（）《》,.!?;:'"()\[\]{}<>~@#%^*_+\-=\/\\|]/g, "");
+ t = t.replace(/唉|啊|嗯|那个|请问|帮我|可以吗|一下|呢|吧|呀|哦|嘛|啦|呗|哈/g, "");
+ t = t.replace(/来点|放点|播点|来首|放首|播首|想听|给我/g, "播");
+ t = t.replace(/歌曲|音乐/g, "歌");
+ return t.slice(0, 80);
+} catch (e) { return String(m || "").slice(0, 80);}
+}
+ // B6 自动歌单只放真歌曲（哄孩子不走这里，儿歌在那边照常用）。
+ function syRecSongOnly(songs) {
+ try {
+ return (songs || []).filter(function (sg) {
+ var n = String((sg && sg.name) || "");
+ return!/儿歌|儿童|睡前故事|故事|有声|童话|相声|评书|催眠|电台剧|广播剧|哄睡/.test(n);
+});
+} catch (e) { return songs || [];}
+}
+ function setupSettingsCards() {
     setInterval(function () {
-      try { hideSpeedUI(); } catch (e0h) {}
-      try { hideLyricBgUI(); scrubLyricBgPrefs(); } catch (e0i) {}
+      // 2.9.12 性能：hideSpeedUI 是全文档 span/div/p/button 逐个 trim，
+      // 以前每 1.5 秒跑一次，手机上就是持续卡顿。现在只在“倍速入口真
+      // 的在页面上”时才扫（setupSpeedUiObserver 看到它出现才置位，5 秒
+      // 内有效），平时只做 10 秒一次的兜底；设置页没开时一律不扫。
+      try { if (Date.now() - sySpeedUiWatch.lastSeen < 5000 || Date.now() - sySpeedUiWatch.lastRun > 10000) { hideSpeedUI(); hideLyricBgUI(); sySpeedUiWatch.lastRun = Date.now(); } } catch (e0h) {}
+      try { scrubLyricBgPrefs(); } catch (e0i) {}
       try {
         // 2.9.6：桥接层卡片只属于自己的分类——设置页切分类时 React 只换自己
         // 的孩子，不会删掉桥接层插进去的外来节点，卡片会漏到别的分类里一直
@@ -8703,7 +8914,10 @@ function hideLyricBgUI() {
             if (el && cat !== homeCat(id)) { try { el.remove(); } catch (e) {} }
           });
         })();
-        if (!document.getElementById("shiyin-ai-key-card")) {
+        // 2.9.12 性能：settingsCardAnchor 是全文档 <p> 扫描，以前设置页
+        // 没开时每 1.5 秒也跑一次。“悬浮球”卡只在“AI 助手”分类里，
+        // 不在那个分类就不找。
+        if (!document.getElementById("shiyin-ai-key-card") && settingsCategory() === "AI 助手") {
           var ballCard = settingsCardAnchor("悬浮球");
           if (ballCard && ballCard.parentNode) ballCard.parentNode.insertBefore(buildAiKeyCard(), ballCard.nextSibling);
         }
@@ -9514,6 +9728,19 @@ function hideLyricBgUI() {
         } catch (e) {}
         return { count: found.length, visible: found.filter(function (f) { return f.w > 0 && f.h > 0; }).length, hiddenCount: speedUiHiddenCount };
       },
+      speedUiWatch: function () { return { lastSeen: sySpeedUiWatch.lastSeen, lastRun: sySpeedUiWatch.lastRun, scans: sySpeedUiWatch.scans }; },
+      memCacheSize: function () { return { mem: memCache.size, stale: memCacheStale.size }; },
+      memCacheFill: function (n) { var i; for (i = 0; i < (n || 0); i++) syMemCachePut(memCache, "probe-" + i, { at: Date.now(), value: i }); return memCache.size; },
+      normDecisionKey: syAiNormKey,
+      junkTest: function (n) { return SYAI_JUNK.test(n || ""); },
+      songOnly: syRecSongOnly,
+      sheetDark: function () { return { on: sySheetDarkState.on, checks: sySheetDarkState.checks, cls: document.documentElement.classList.contains("sy-sheet-dark") }; },
+      storyCollapse: function () { return { on: syStoryCollapse.on, collapsed: syStoryCollapse.collapsed, lastAt: syStoryCollapse.lastAt }; },
+      setStoryAutoCollapse: function (on) { syStoryCollapse.on = !!on; return syStoryCollapse.on; },
+      bridgeErrors: function () { return syBridgeErrors.slice(-5); },
+      heldGlowCap: function () { return HELD_GLOW_MAX_SCALE; },
+      wordCalRafTicks: function () { return wordCalRafTicks; },
+      proofreadRefill: syProofreadRefillLine,
       lyricExtraPrefs: lyricExtraPrefs,
       applyLyricExtra: applyLyricExtra,
       xfadeTailInfo: function () { return { tail: !!xfadeState.tail, tailFading: xfadeState.tailFading, warmGhost: !!(xfadeState.warmGhost && xfadeState.warmGhost.el), warmPlaying: !!(xfadeState.warmGhost && xfadeState.warmGhost.el && !xfadeState.warmGhost.el.paused), warmCt: (xfadeState.warmGhost && xfadeState.warmGhost.el) ? xfadeState.warmGhost.el.currentTime : null, dur: xfadeSongDuration() }; },
@@ -9631,7 +9858,7 @@ function hideLyricBgUI() {
      仅本机可见，面板里写明。
    - AI 翻唱：没有神经网络变声模型，是 DSP 音高/共振峰变换 + 音色
      预设，面板里写明“AI 变声（DSP 音色变换），不是真人翻唱”。 */
-var SYAI299_VERSION = "2.9.11";
+var SYAI299_VERSION = "2.9.12";
 var SYAI299_STORE = "shiyin-ai299-v1";
 
 /* ---- 共享：cookie / 搜索 / 歌单 ---- */
@@ -9669,7 +9896,7 @@ function syAiSearchMany(queries, cap, minDurMs) {
     return Array.from(byId.values()).slice(0, cap);
   });
 }
-var SYAI_JUNK = /伴奏|karaoke|卡拉OK|铃声|试听片段|片段版|纯音乐版|钢琴版|八音盒|轻音乐版|钢琴曲版|雨声|白噪音|白噪声|Rain Sounds|rain sounds|빗소리|Rain\s*\d/i;
+var SYAI_JUNK = /伴奏|karaoke|卡拉OK|铃声|试听片段|片段版|纯音乐版|钢琴版|八音盒|轻音乐版|钢琴曲版|雨声|白噪音|白噪声|Rain Sounds|rain sounds|빗소리|Rain\s*\d|睡前故事|有声|童话|相声|评书|电台剧|广播剧|故事汇|哄睡故事|儿童故事/i;
 function syAiPlaylist(queries, cap, opts) {
   opts = opts || {};
   cap = cap || 24;
@@ -11398,7 +11625,7 @@ try {
    - LLM 一律走用户自己的大模型密钥（callLLM）；没填密钥时需要出主
      意的功能都有本地规则兜底，照样出真结果，只是不如 LLM 会说话；
      绝不用本地规则冒充 AI。 */
-var SYAI299B_VERSION = "2.9.11";
+var SYAI299B_VERSION = "2.9.12";
 var SYAI299B_STORE = "shiyin-ai299b-v1";
 var SYAI299B_EQ_FREQS = [31, 62, 125, 250, 500, 1000, 2000, 4000, 8000, 16000];
 
@@ -12638,7 +12865,7 @@ homeStripPresent: function () { return!!document.getElementById("sy-ai299b-home"
      记）；记录没攒够就如实说，不编历史。
    - LLM 一律走用户自己的大模型密钥；没密钥时有本地规则兜底，绝不用
      本地规则冒充 AI。 */
-var SYAI299C_VERSION = "2.9.11";
+var SYAI299C_VERSION = "2.9.12";
 var SYAI299C_STORE = "shiyin-ai299c-v1";
 function syAi299cStore() {
   try { var v = JSON.parse(localStorage.getItem(SYAI299C_STORE) || "null"); if (v && typeof v === "object") return v; } catch (e) {}
@@ -14017,6 +14244,24 @@ function syPolishCurrentSheet() {
   return null;
 }
 
+// 2.9.12 封面取色回落：取色失败/没封面时，以前只把 syPolish.css 置空
+// 就返回，上一首歌的取色底还留在歌词页上（看着像新歌用了旧颜色）。
+// 现在回落到当前主题底色（暖暗 #171310 / 暖白 #f6f4f0），不再留旧色。
+function syPolishApplyBase(dark) {
+  try {
+    var base = dark ? "#171310" : "#f6f4f0";
+    syPolish.css = base; syPolish.rgb = null;
+    var o = syPolishCurrentOverlay();
+    if (o) syPolishApplyTint(o);
+    var sh = syPolishCurrentSheet();
+    if (sh) {
+      try {
+        var bgImg = getComputedStyle(sh).backgroundImage || "none";
+        if (bgImg === "none") sh.style.backgroundColor = base;
+      } catch (e2) {}
+    }
+  } catch (e) {}
+}
 // 每 2s 巡逻：歌变了/封面变了就重新取色；顺带给标题一个切歌入场。
 function syPolishTick() {
   try {
@@ -14033,11 +14278,11 @@ function syPolishTick() {
         if (t) { t.classList.remove("sy-song-enter"); void t.offsetWidth; t.classList.add("sy-song-enter"); setTimeout(function () { try { t.classList.remove("sy-song-enter"); } catch (e) {} }, 400); }
       } catch (e) {}
     }
-    if (!url) { syPolish.status = "no-cover"; syPolish.css = null; return; }
+    if (!url) { syPolish.status = "no-cover"; try { var ov0 = syPolishCurrentOverlay(); syPolishApplyBase(ov0 ? syPolishIsDark(ov0) : false); } catch (e0) {} return; }
     var ov = syPolishCurrentOverlay();
     var dark = ov ? syPolishIsDark(ov) : false;
     syPolishSample(url, dark, function (css, rgb, err) {
-      if (err) { syPolish.status = "fallback"; syPolish.lastErr = err; syPolish.css = null; return; }
+      if (err) { syPolish.status = "fallback"; syPolish.lastErr = err; syPolishApplyBase(dark); return; }
       syPolish.css = css; syPolish.rgb = rgb; syPolish.status = "ok"; syPolish.lastErr = "";
       var o = syPolishCurrentOverlay();
       if (o) syPolishApplyTint(o);
@@ -14081,6 +14326,14 @@ function injectPolishStyle() {
     ".np-theme-vinyl div[aria-label=\"更多操作\"],.np-theme-fluid div[aria-label=\"更多操作\"]{" +
     "background:rgba(30,25,21,.78) !important;border-color:rgba(255,255,255,.09) !important;" +
     "box-shadow:0 12px 40px rgba(0,0,0,.45) !important}" +
+    // 2.9.12 更多菜单白底根因：主题类挂在歌词 overlay 根上，不在弹窗
+    // 的祖先链上，弹窗被 portal 挂到根节点时暗色规则匹配不到，白底
+    // 规则赢了。桥接层在 <html> 上挂 .sy-sheet-dark（见
+    // setupSheetDarkWatch，按实际底色判断），这里再接暗色玻璃。
+    // 2.9.12 “均衡器”竖着换行：菜单里的按钮和行不许换行。
+    "html.sy-sheet-dark div[aria-label=\"更多操作\"]{background:rgba(30,25,21,.88) !important;border-color:rgba(255,255,255,.1) !important;box-shadow:0 12px 40px rgba(0,0,0,.5) !important;color:#f5efe6 !important}" +
+    "html.sy-sheet-dark div[aria-label=\"更多操作\"] button,html.sy-sheet-dark div[aria-label=\"更多操作\"] div{color:#f5efe6 !important}" +
+    "div[aria-label=\"更多操作\"] button,div[aria-label=\"更多操作\"]>div{white-space:nowrap!important}" +
     // 3 细腻动效：弹簧曲线（.34,1.56,.64,1），切歌入场 / 点赞回弹 / 按钮按压。
     "@keyframes sy-song-enter{from{opacity:0;transform:translateY(5px)}to{opacity:1;transform:translateY(0)}}" +
     ".sy-song-enter{animation:sy-song-enter .35s cubic-bezier(.34,1.56,.64,1)}" +
@@ -14113,7 +14366,8 @@ try {
     isDark: function (root) { return syPolishIsDark(root); },
     tick: syPolishTick,
     coverUrl: syPolishCoverUrl,
-    applyTint: function (root) { return syPolishApplyTint(root); }
+    applyTint: function (root) { return syPolishApplyTint(root); },
+    applyBase: function (dark) { syPolishApplyBase(!!dark); return syPolish.css; },
   };
 } catch (e) {}
 
@@ -14653,7 +14907,8 @@ function syRecRankSongs(songs, opts) {
       return syRecHash(today + "|" + b.s.name) - syRecHash(today + "|" + a.s.name);
     });
     var out = scored.filter(function (x) { return x.sc > -100; }).map(function (x) { x.s._recWhy = x.why || ""; x.s._recScore = x.sc; return x.s; });
-    return out.length ? out : songs;
+    // 2.9.12：全被不喜欢就返回空，不再把不喜欢的歌偷偷塞回来。
+    return out;
   } catch (e) { return songs; }
 }
 function syRecCapOf(queueName) {
@@ -14745,10 +15000,10 @@ function syRecAutoLists(force) {
     jobs = jobs.filter(function (j) { return !(dismissed[j.key] && Date.now() - dismissed[j.key] < 7 * 86400000); });
     return Promise.all(jobs.map(function (j) {
       return syAiPlaylist(j.queries, j.cap).then(function (songs) {
-        var list = songs;
+        var list = syRecSongOnly(songs);
         if (j.energy) {
           list = list.filter(function (sg) { var e = xfadeStyleOf(sg.name, sg.artists).energy; return j.energy === "low" ? e !== "high" : e !== "low"; });
-          if (list.length < 5) list = songs;
+          if (list.length < 5) list = syRecSongOnly(songs);
         }
         return { key: j.key, name: j.name, desc: j.desc, songs: list.slice(0, j.cap), at: Date.now() };
       }).catch(function () { return { key: j.key, name: j.name, desc: j.desc, songs: [], at: Date.now() }; });
