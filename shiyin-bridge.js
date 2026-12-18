@@ -98,7 +98,7 @@
     });
   }
 
-  var BRIDGE_VERSION = "2.9.16";
+  var BRIDGE_VERSION = "2.9.17";
   // 2.9.3 的教训：APK 里打了旧网关（缺 /tts、/llm、/weapi），桥接层以为网关是好的，
   // 结果 AI 不会说话、相似歌手也坏了，探针还查不出来（探针测的是 Linux 网关）。
   // 从 2.9.4 起，桥接层读网关的 /ping 版本，低于这个数就明说版本太旧。
@@ -886,7 +886,92 @@
     return lines;
   }
 
-  function https(url) {
+ /* ============ 2.9.17 逐字时间（实测，lyric-align + faster-whisper） ============
+用户 2026-12-18 选了“全套都要”里的第二项。以前逐字是估算的：LRC 行没有
+词时间，客户端按行长平均分，所以会整行滞后、跳行、held-note 乱放大。
+现在改成实测：在用户的 Windows 电脑上用 tools/lyric-align-batch
+（faster-whisper 先把音频转成带词时间的文本，再按官方歌词逐行模糊匹
+配锚定）离线批量算好每首歌每个词的开始/时长，导成 JSON，从设置 →
+AI助手 → AI 引擎 →“逐字时间（实测）”导入，存在本机 localStorage
+（键 shiyin-wordtime-v1，最多 200 首，旧的先出）。播放时有实测表就用
+实测的词时间，没有就回落到 YRC 真逐字，再没有才用估算；歌词文字、逐
+字对齐、翻译、held-note 封顶 1.24x 都不动。只对用户已付费可听的歌做
+这件事；导入文件只在本机读，不上传。 */
+var SY_WORDTIME_STORE = "shiyin-wordtime-v1";
+var SY_WORDTIME_CAP = 200;
+function syWordTimeLoad() {
+try { var v = JSON.parse(localStorage.getItem(SY_WORDTIME_STORE) || "null"); if (v && v.songs) return v;} catch (e) {}
+return { songs: {}, order: []};
+}
+function syWordTimeSave(s) { try { localStorage.setItem(SY_WORDTIME_STORE, JSON.stringify(s));} catch (e) {}}
+function syWordTimeNorm(t) { return String(t || "").replace(/[\s.,!?;:，。、；：？！「」『』（）《》\u3010\u3011·—…'"“”'']/g, "").toLowerCase();}
+function syWordTimeImport(data) {
+// data: {songs:[{id, name, words:[{t,dur,text}]}]} 或 {id: {name, words}}；
+// 只认数字 id、非空 words、每词 t/dur 数字；坏条目跳过并计数，绝不抛错。
+var added = 0, updated = 0, skipped = 0;
+try {
+var list = [];
+if (data && Array.isArray(data.songs)) list = data.songs;
+else if (data && typeof data === "object") Object.keys(data).forEach(function (k) { var v = data[k]; if (v) list.push({ id: Number(k), name: v.name, words: v.words});});
+var s = syWordTimeLoad();
+list.forEach(function (it) {
+var id = Number(it && it.id);
+var words = (it && Array.isArray(it.words)? it.words: []).filter(function (w) {
+return w && isFinite(Number(w.t)) && isFinite(Number(w.dur)) && String(w.text || "").trim()!== "";
+}).map(function (w) { return { t: Math.max(0, Math.round(Number(w.t))), dur: Math.max(0, Math.round(Number(w.dur))), text: String(w.text)};});
+if (!(id > 0) ||!words.length) { skipped++; return;}
+if (s.songs[id]) updated++; else added++;
+s.songs[id] = { name: String(it.name || ""), words: words, source: "lyric-align", at: Date.now()};
+var oi = s.order.indexOf(id); if (oi >= 0) s.order.splice(oi, 1);
+s.order.push(id);
+});
+while (s.order.length > SY_WORDTIME_CAP) { var old = s.order.shift(); try { delete s.songs[old];} catch (e) {}}
+syWordTimeSave(s);
+} catch (e) {}
+return { added: added, updated: updated, skipped: skipped, total: Object.keys(syWordTimeLoad().songs).length};
+}
+function syWordTimeFor(id) { try { var s = syWordTimeLoad(); return s.songs[Number(id)] || null;} catch (e) { return null;}}
+function syWordTimeApply(lines, songId) {
+// lines: 歌词 loader 拼好的行（每行 {t, text, words}）。只有当行没有词时间
+// （LRC 行 words 为空）且这首歌有实测表时才填；按行文本归一化 + 行首时间
+// 就近匹配实测词；匹配不上那行保持估算。返回 {applied, source}。
+var out = { applied: 0, source: "estimate"};
+try {
+if (!lines ||!lines.length) return out;
+var tab = syWordTimeFor(songId);
+if (!tab ||!tab.words ||!tab.words.length) return out;
+var pool = tab.words.slice();
+lines.forEach(function (line) {
+if (line.words && line.words.length) return;
+var want = syWordTimeNorm(line.text);
+if (!want) return;
+var best = -1, bestD = Infinity;
+for (var i = 0; i < pool.length; i++) {
+var d = Math.abs(pool[i].t - line.t);
+if (d < bestD) { bestD = d; best = i;}
+}
+if (best < 0 || bestD > 2000) return;
+var got = [], need = want, cur = best;
+while (cur < pool.length && need.length) {
+var wtext = syWordTimeNorm(pool[cur].text);
+if (!wtext) { cur++; continue;}
+if (need.indexOf(wtext) === 0) { got.push(pool[cur]); need = need.slice(wtext.length); cur++;}
+else break;
+}
+if (got.length &&!need.length) {
+line.words = got.map(function (w) { return { t: w.t, dur: w.dur, text: w.text};});
+out.applied++;
+}
+});
+if (out.applied) out.source = "real";
+} catch (e) {}
+return out;
+}
+function syWordTimeStats() {
+try { var s = syWordTimeLoad(); return { count: Object.keys(s.songs).length, songs: s.order.slice(-10).map(function (id) { return { id: id, name: (s.songs[id] && s.songs[id].name) || ""};})};} catch (e) { return { count: 0, songs: []};}
+}
+
+function https(url) {
     return typeof url === "string" ? url.replace(/^http:\/\//, "https://") : "";
   }
 
@@ -1089,12 +1174,41 @@ var AI_PRESETS = [
 { name: "DeepSeek", endpoint: "https://api.deepseek.com/v1", model: "deepseek-chat", vpn: false},
 { name: "通义千问", endpoint: "https://dashscope.aliyuncs.com/compatible-mode/v1", model: "qwen-plus", vpn: false},
 { name: "智谱 GLM", endpoint: "https://open.bigmodel.cn/api/paas/v4", model: "glm-4-flash", vpn: false},
-{ name: "硅基流动", endpoint: "https://api.siliconflow.cn/v1", model: "Qwen/Qwen2.5-7B-Instruct", vpn: false},
+{ name: "硅基流动", endpoint: "https://api.siliconflow.cn/v1", model: "deepseek-ai/DeepSeek-V4-Flash", vpn: false},
 { name: "Gemini", endpoint: "https://generativelanguage.googleapis.com/v1beta/openai", model: "gemini-2.0-flash", vpn: true},
 { name: "GitHub Models", endpoint: "https://models.github.ai/inference", model: "openai/gpt-4o-mini", vpn: true},
 { name: "OpenAI", endpoint: "https://api.openai.com/v1", model: "gpt-4o-mini", vpn: true},
 { name: "Pollinations（需 key）", endpoint: "https://text.pollinations.ai/openai", model: "openai-fast", vpn: true},
 ];
+/* ============ 2.9.17 硅基流动：真流式 + 快/深双模型 ============
+   用户 2026-12-18 选了“全套都要”里的第一项。硅基流动
+   （api.siliconflow.cn/v1）是 OpenAI 兼容接口，支持标准 SSE 流式——首字
+   不用等整段生成完，边想边说。模型分两档（都在 siliconflow.cn 模型页可
+   查，价格以官网为准）：
+   - 快答档 Qwen/Qwen2.5-7B-Instruct：免费档小模型，只做打招呼、意图判断、
+     皮肤情绪精判这类短活；
+   - 深聊档 deepseek-ai/DeepSeek-V4-Flash：讲解、故事、调音、翻译这类长活
+     （约 ¥0.45 输入 / ¥1.35 输出每百万 token）。
+   密钥还是走老路：设置 → AI助手 → 大模型密钥，选“硅基流动”粘贴；
+   没填硅基流动的 key，就用回原来填的 DeepSeek/通义千问密钥，不会断掉。
+   密钥只存在本机 localStorage，不写进代码、不写进日志、不上传。 */
+var SYAI_SF_FAST_MODEL = "Qwen/Qwen2.5-7B-Instruct";
+var SYAI_SF_DEEP_MODEL = "deepseek-ai/DeepSeek-V4-Flash";
+function syAiModelFor(cfg, opts) {
+  if (cfg && cfg.name === "硅基流动") {
+    if (opts && opts.modelKind === "fast") return SYAI_SF_FAST_MODEL;
+    return SYAI_SF_DEEP_MODEL;
+  }
+  return (cfg && cfg.model) || "deepseek-chat";
+}
+function syAiSpeedNoteModel(cfg, opts) {
+  try {
+    if (cfg && cfg.name === "硅基流动") {
+      if (opts && opts.modelKind === "fast") syAiSpeed.sfFast++;
+      else syAiSpeed.sfDeep++;
+    }
+  } catch (e) {}
+}
 // 2.9.5 API 接口大开关（跟网站最新版同款）：开 = 用用户填的密钥 AI；
 // 关 = 用本地 AI（离线说明），绝不调用户密钥。默认：没填过开关时，
 // 有密钥就开、没密钥就关；填密钥保存时自动打开。
@@ -1144,7 +1258,7 @@ try { localStorage.setItem(AI_KEY_STORE, JSON.stringify(cfg));} catch (e) {}
 var SYAI_SYSTEM = "你是音乐播放器「拾音」里的 AI 助手，说话像真人朋友：简短、自然、会接梗，先说重点，再补一句；不要客套话，不要列清单，不要书面语，不要播音腔。用户要求只输出 JSON 时，只输出 JSON，不要多说一个字。";
 var SYAI_SYSTEM_BOLD = "你是音乐播放器「拾音」里的 AI 助手，性格直、有态度：说话像真人朋友，简短带劲，会接梗、会吐槽、敢开玩笑、敢说自己的喜好，先说重点，再补一句狠的或逗的；听到好歌敢吹，听到烂歌敢直说难听；不要客套话，不要列清单，不要书面语，不要播音腔。用户要求只输出 JSON 时，只输出 JSON，不要多说一个字。";
 var SYAI_SYSTEM_WILD = "你是音乐播放器「拾音」里的 AI 助手，性格野、嘴不饶人：说话冲、敢下判断、敢起外号、敢吐槽，听到神仙歌敢吹上天，听到难听的敢直接说受不了；但只冲歌、不冲人，绝不骂用户、绝不拿用户开涮；简短，先说重点，再补一句狠的；不要客套话，不要列清单，不要书面语，不要播音腔。用户要求只输出 JSON 时，只输出 JSON，不要多说一个字。";
-var syAiSpeed = { streamOk: 0, streamFail: 0, nonStreamFallback: 0, firstTokenMs: [], cacheHits: 0, warmRuns: 0, warmHits: 0, fastReplies: 0 };
+var syAiSpeed = { streamOk: 0, streamFail: 0, nonStreamFallback: 0, firstTokenMs: [], cacheHits: 0, warmRuns: 0, warmHits: 0, fastReplies: 0, sfFast: 0, sfDeep: 0 };
 var syAiDecisionCache = {};
 function syAiSpeedNoteFirstToken(ms) { try { syAiSpeed.firstTokenMs.push(Math.round(ms)); if (syAiSpeed.firstTokenMs.length > 50) syAiSpeed.firstTokenMs.shift(); } catch (e) {} }
 function syAiLlmMessages(prompt, opts) {
@@ -1161,7 +1275,7 @@ var base = String(cfg.endpoint || "").replace(/\/+$/, "");
 var url = base + "/chat/completions";
 var temperature = opts.temperature == null? 0.7: opts.temperature;
 var maxTokens = opts.maxTokens || 800;
-var model = cfg.model || "deepseek-chat";
+var model = syAiModelFor(cfg, opts); try { syAiSpeedNoteModel(cfg, opts); } catch (e) {}
 var idleMs = opts.idleMs || 20000;
 var totalMs = opts.totalMs || 90000;
 var startedAt = Date.now();
@@ -1254,7 +1368,7 @@ var url = base + "/chat/completions";
 var timeoutMs = opts.timeoutMs || 30000;
 var temperature = opts.temperature == null? 0.7: opts.temperature;
 var maxTokens = opts.maxTokens || 800;
-var model = cfg.model || "deepseek-chat";
+var model = syAiModelFor(cfg, opts); try { syAiSpeedNoteModel(cfg, opts); } catch (e) {}
 var parseLlm = function (r) {
 return r.json().then(function (j) {
 if (!r.ok) {
@@ -2653,7 +2767,10 @@ return out;
               romaText = romaText.replace(/\s+/g, "");
               return { t: line.t, dur: line.dur, text: line.text, trans: trans, roma: romaText, words: line.words };
             });
-            return { lines: lines, hasTrans: lines.some(function (l) { return !!l.trans; }) };
+            var wt = { applied: 0, source: "estimate" };
+            try { wt = syWordTimeApply(lines, id); } catch (e) {}
+            var hasYrc = original.some(function (l) { return l.words && l.words.length; });
+            return { lines: lines, hasTrans: lines.some(function (l) { return !!l.trans; }), wordSource: wt.applied ? "real" : (hasYrc ? "yrc" : "estimate"), wordRealLines: wt.applied };
           });
       });
     },
@@ -3148,7 +3265,7 @@ var llmDecision = function () {
     var stateText = state ? ("播放器状态：音质 " + (state.quality || "") + "，音效 " + (state.effect || "") + "，皮肤 " + (state.skin || "") + "，播放模式 " + (state.mode || "") + "，音量 " + Math.round((state.volume || 0) * 100) + "%，AI 衔接" + (xfadeState.enabled ? "开着" : "关着") + "，" + (state.sleepInMin > 0 ? "定时关闭还有约 " + Math.round(state.sleepInMin) + " 分钟" : "没有设定时关闭") + "。") : "";
     var historyText = history.map(function (h) { return (h.role === "user" ? "用户：" : "助手：") + String(h.text || "").slice(0, 200); }).join("\n");
     var prompt = "你是嵌在音乐播放器「拾音」里的 AI 助手，帮用户听歌。回复会被真人语音念出来，所以像真人跟朋友聊天一样说话：意思完整、连贯自然，不要碎句，不要书面语，不要播音腔。回答简短，一般两到三句话，讲歌词和故事可以五到八句；不要客套话，不要列清单，不要用括号、引号、书名号、星号、表情符号，数字写成中文说法。" + syAiBoldPersonaLine() + "\n" + currentText + "\n" + timeText + stateText + "\n" + (historyText ? "对话历史：\n" + historyText + "\n" : "") + (mat.lyricBlock ? "当前歌曲歌词（括号内是官方中文翻译）：\n" + mat.lyricBlock + "\n" : "") + (mat.storyBlock ? "当前歌曲真实资料（只能基于这些讲，不许编造资料里没有的年份、奖项和轶事）：\n" + mat.storyBlock + "\n" : "") + "用户说：" + msg + "\n\n只输出一个 JSON 对象，不要 markdown、不要解释：{\"reply\":\"你要说的话\",\"intent\":\"chat、search、play、similar、artist_similar、playlist、daily、fm、queue、lyric、lyric_line、story、control、create_playlist 中的一个\",\"query\":\"搜索词或歌手名，没有就空字符串\",\"queries\":[\"配歌单用的搜索词组，四到六组，没有就空数组\"],\"autoplay\":true或false,\"queueMode\":\"none、append、next 中的一个\",\"control\":\"none或pause、resume、next、prev、like、roam、stop_roam、story_on、story_off、story_now、tune_bass、tune_vocal、tune_bright、tune_warm、volume_up、volume_down、volume_set、mute、unmute、shuffle、repeat_one、order、quality_best、quality_lossless、quality_standard、effect_set、skin_set、speed_set、sleep_set、sleep_cancel、seek_forward、seek_back、restart、fullscreen_lyrics、now_playing、ai_tune_on、ai_tune_off、xfade_on、xfade_off中的一个\",\"value\":数字，没有就0,\"text\":\"音效名或皮肤名，没有就空字符串\",\"control2\":\"第二个控制，同上，没有就none\",\"value2\":0,\"text2\":\"\",\"playlistName\":\"歌单名，没有就空字符串\",\"playlistDesc\":\"一句话说清歌单的味道\",\"count\":想要几首，没有就0,\"minutes\":想听几分钟，没有就0,\"artistFocus\":true或false,\"allowInstrumental\":true或false,\"seedSimilar\":true或false}。\n意图说明：想听某首/某歌手的歌并直接播是 play；找歌不直接播是 search；和当前歌相似是 similar；和某歌手风格像的歌是 artist_similar；想要一份歌单或一组歌是 playlist（queries 写四到六组、每组一个角度，第一组主题词组，后面写代表歌手、代表歌曲、流派词组；playlistName 起个好听的名字，不要就叫某某歌单；count/minutes 按用户说的填，没说就 0；主要是某一个歌手的歌单 artistFocus=true；睡前助眠、学习专注、纯音乐可以接受伴奏 allowInstrumental=true；像当前这首歌的歌单 seedSimilar=true；autoplay 默认 true，只有用户明确说先看看、别放才 false）；明确说建歌单、存起来是 create_playlist（和 playlist 一样配，系统会存到他网易云）；每日推荐是 daily；私人电台是 fm；加到队列是 queue（下一首放、插队 queueMode=next；排在后面 queueMode=append；value 填要排几首）；讲歌词大意是 lyric；逐句讲是 lyric_line；讲背景故事是 story；控制播放器是 control（开关歌曲衔接也是 control，xfade_on、xfade_off；切歌时上一首淡出、下一首淡入，按两首歌的风格情绪来）；其它聊天是 chat。一句话里有两个控制指令时（如三十分钟后关闭，音量调到百分之四十），第一个填 control/value/text，第二个填 control2/value2/text2，两个都要填。不知道就 reply 里直说不知道，不要编造。讲背景故事时先讲出处（真实资料开头的出处行），再讲剧情；出处行说没写就直说不知道，不要编一部动画出来；不要在回复里说这是什么语言（不要出现日语歌/韩语歌/英语歌这类标签），语言只体现在读音上；外语歌名按原语言读，日语原文用「」括起来，韩语、英语、法语等直接写原文。";
-    return callLLM(prompt, { maxTokens: 600, temperature: 0.7, timeoutMs: 20000 }).then(function (txt) {
+    return callLLM(prompt, { maxTokens: 600, temperature: 0.7, timeoutMs: 20000, modelKind: "fast" }).then(function (txt) {
       var parsed = null;
       try { parsed = JSON.parse(String(txt || "").replace(/```json|```/g, "").trim()); } catch (e) { parsed = null; }
       if (!parsed || typeof parsed.reply !== "string" || VALID_INTENTS.indexOf(parsed.intent) < 0) return null;
@@ -4568,14 +4685,137 @@ function mergePartsAudio(parts) {
   bufs.forEach(function (b) { merged.set(b, off); off += b.length; });
   return merged.length > 1000 ? u8ToBase64(merged) : null;
 }
+/* ============ 2.9.17 Kokoro-82M 真人声 ============
+   用户 2026-12-18 选了“全套都要”里的第三项。Kokoro-82M 是 82M 参数的
+   TTS，Apache-2.0 许可（代码和权重都可商用），CPU 就能跑，不用 key、
+   不按量付费。浏览器里用 kokoro-js（@huggingface/transformers 驱动，
+   jsDelivr +esm 加载，模型 onnx-community/Kokoro-82M-v1.0-ONNX，q8 量化，
+   首次下载约 90MB，之后浏览器缓存）。
+   诚实边界（2026-12-18 实测 kokoro-js 1.2.1 的音色表）：官方库的音色表
+   只有英文音色（af_heart/af_bella/af_sarah/am_adam/am_michael 等），中文
+   （zf_xiaoxiao 等）和日文（jf_alpha 等）音色虽然在模型仓库里有 .bin，
+   但 kokoro-js 不认，传了会直接报错。所以这一版 Kokoro 只读英文段落，
+   中文/日文段落仍走原来的 Edge 神经语音；等官方放出中文/日文音色再接。
+   音色只用下面这张预设表，绝不克隆任何真人歌手的声音，也没有自定义音
+   色入口。加载失败、没网、模型下不下来，全部回落到 Edge，不影响说话。 */
+var SY_KOKORO_MODEL = "onnx-community/Kokoro-82M-v1.0-ONNX";
+var SY_KOKORO_JS_URL = "https://cdn.jsdelivr.net/npm/kokoro-js@1.2.1/+esm";
+var SY_KOKORO_ENGINE_STORE = "shiyin-tts-engine-v1";
+var SY_KOKORO_VOICES_EN = {
+  "gentle-f": "af_heart", "bright-f": "af_bella", "sweet-f": "af_sarah", "wise-f": "af_nicole",
+  "magnetic-m": "am_michael", "bright-m": "am_adam", "calm-m": "am_fenrir", "youth": "am_puck"
+};
+var syKokoroEngine = null;
+var syKokoroLoading = null;
+var syKokoroFailed = false;
+var syKokoroStats = { loads: 0, loadOk: 0, loadFail: 0, spokenSegs: 0, fallbacks: 0 };
+function syTtsEngine() { try { var v = localStorage.getItem(SY_KOKORO_ENGINE_STORE); if (v === "kokoro" || v === "edge") return v; } catch (e) {} return "edge"; }
+function syTtsSetEngine(v) { try { localStorage.setItem(SY_KOKORO_ENGINE_STORE, v === "kokoro" ? "kokoro" : "edge"); } catch (e) {} return syTtsEngine(); }
+function syKokoroVoiceFor(preset, lang) {
+  // 只有英文段落走 Kokoro；中文/日文/其它语言返回 ""，调用方回落到 Edge。
+  if (lang !== "en") return "";
+  return SY_KOKORO_VOICES_EN[preset] || SY_KOKORO_VOICES_EN["gentle-f"];
+}
+function syKokoroLoad() {
+  if (syKokoroEngine) return Promise.resolve(syKokoroEngine);
+  if (syKokoroFailed) return Promise.reject(new Error("kokoro-load-failed-before"));
+  if (syKokoroLoading) return syKokoroLoading;
+  syKokoroStats.loads++;
+  var loader = null;
+  try { loader = window.__shiyinKokoroTestLoader || null; } catch (e) {}
+  var p;
+  if (loader) {
+    p = Promise.resolve().then(function () { return loader(); });
+  } else {
+    p = import(SY_KOKORO_JS_URL).then(function (mod) {
+      if (!mod || !mod.KokoroTTS) throw new Error("kokoro-js 无 KokoroTTS");
+      return mod.KokoroTTS.from_pretrained(SY_KOKORO_MODEL, { dtype: "q8", device: "wasm" });
+    });
+  }
+  syKokoroLoading = p.then(function (eng) {
+    syKokoroEngine = eng; syKokoroStats.loadOk++; syKokoroLoading = null; return eng;
+  }, function (err) {
+    syKokoroFailed = true; syKokoroStats.loadFail++; syKokoroLoading = null; throw err;
+  });
+  return syKokoroLoading;
+}
+function syKokoroWavToBase64(floatData, sampleRate) {
+  // Float32 PCM → 16-bit WAV base64（和 Edge 回的 MP3 一样，客户端直接播）。
+  try {
+    var n = floatData.length;
+    var buf = new ArrayBuffer(44 + n * 2);
+    var dv = new DataView(buf);
+    var ws = function (o, s) { for (var i = 0; i < s.length; i++) dv.setUint8(o + i, s.charCodeAt(i)); };
+    ws(0, "RIFF"); dv.setUint32(4, 36 + n * 2, true); ws(8, "WAVE"); ws(12, "fmt ");
+    dv.setUint32(16, 16, true); dv.setUint16(20, 1, true); dv.setUint16(22, 1, true);
+    dv.setUint32(24, sampleRate, true); dv.setUint32(28, sampleRate * 2, true);
+    dv.setUint16(32, 2, true); dv.setUint16(34, 16, true); ws(36, "data");
+    dv.setUint32(40, n * 2, true);
+    for (var i = 0; i < n; i++) { var v = Math.max(-1, Math.min(1, floatData[i])); dv.setInt16(44 + i * 2, v < 0 ? v * 32768 : v * 32767, true); }
+    var bytes = new Uint8Array(buf);
+    var bin = ""; var CH = 8192;
+    for (var j = 0; j < bytes.length; j += CH) bin += String.fromCharCode.apply(null, bytes.subarray(j, j + CH));
+    return btoa(bin);
+  } catch (e) { return null; }
+}
+function syKokoroSpeakSeg(text, voice, lang) {
+  // 单段英文文本 → Kokoro 合成；非英文返回 null（调用方走 Edge）。
+  var kv = syKokoroVoiceFor(voice, lang);
+  if (!kv) return Promise.resolve(null);
+  return syKokoroLoad().then(function (eng) {
+    return eng.generate(text, { voice: kv });
+  }).then(function (audio) {
+    var data = audio && audio.data;
+    if (!data || !data.length) throw new Error("kokoro 空音频");
+    syKokoroStats.spokenSegs++;
+    return { pcm: data, rate: (audio && audio.sampling_rate) || 24000, lang: lang, audio: syKokoroWavToBase64(data, (audio && audio.sampling_rate) || 24000) };
+  });
+}
+function syKokoroSpeakAll(segments, voice) {
+  // 全部段落都要能 Kokoro 才走 Kokoro；有一段非英文就整体回落 Edge，
+  // 不混两种声音（一段真人声、一段机器声更难听）。失败也在里面回落。
+  try {
+    if (!segments || !segments.length) return null;
+    for (var i = 0; i < segments.length; i++) {
+      if (!syKokoroVoiceFor(voice, segments[i].lang)) return null;
+    }
+    var ps = segments.map(function (seg) { return syKokoroSpeakSeg(seg.text, voice, seg.lang); });
+    return Promise.all(ps).then(function (results) {
+      if (results.some(function (r) { return !r || !r.pcm || !r.pcm.length; })) throw new Error("kokoro 某段没出声");
+      // WAV 不能像 MP3 那样直接拼字节：先拼 PCM，再编成一个 WAV。
+      var total = 0, rate = 24000;
+      results.forEach(function (r) { total += r.pcm.length; rate = r.rate || rate; });
+      var all = new Float32Array(total); var off = 0;
+      results.forEach(function (r) { all.set(r.pcm, off); off += r.pcm.length; });
+      var parts = results.map(function (r) { return { audio: r.audio, lang: r.lang }; });
+      return { audio: syKokoroWavToBase64(all, rate), parts: parts };
+    }).catch(function () {
+      syKokoroStats.fallbacks++;
+      return speakTextFallback(segments, voice).then(function (fb) {
+        if (fb && fb.parts && fb.parts.length) return { audio: mergePartsAudio(fb.parts), parts: fb.parts };
+        return { parts: null, audio: null };
+      });
+    });
+  } catch (e) { return null; }
+}
 function speakTextImpl(text, voice) {
   var cleaned = cleanSpeakText(text);
   if (!cleaned) return Promise.resolve({ parts: null, audio: null });
   var segments = segmentSpeech(cleaned);
   if (!segments.length) return Promise.resolve({ parts: null, audio: null });
-  var cacheKey = String(voice || "gentle-f") + "\n" + cleaned;
+  var cacheKey = syTtsEngine() + "|" + String(voice || "gentle-f") + "\n" + cleaned;
   var hit = speakCache.get(cacheKey);
   if (hit) return hit;
+  // 2.9.17 Kokoro：引擎选了 Kokoro 时先走 Kokoro（只读英文段落）；有一段
+  // 非英文就整体回落 Edge，不混两种声音；加载失败也在里面回落。
+  if (syTtsEngine() === "kokoro") {
+    var kp = syKokoroSpeakAll(segments, voice);
+    if (kp) {
+      speakCache.set(cacheKey, kp);
+      if (speakCache.size > 12) { var oldestK = speakCache.keys().next().value; if (oldestK) speakCache.delete(oldestK); }
+      return kp;
+    }
+  }
   // 每段语言一次 Edge 调用（单个 prosody，预设基础值），并行；
   // 回 {audio, parts}，新版客户端修静音、交叉淡化接缝，旧版直接播 audio。
   var p = Promise.all(segments.map(function (seg) {
@@ -8010,8 +8250,20 @@ function aiKaraokeResetForSong() { aiKaraokeHeld = {}; aiKaraokeLang = {}; aiKar
       '<p id="sy-ai-status" style="margin-top:8px;font-size:13px;color:#737373">' + (saved ? '已填写（' + escAttr(saved.name) + ' · 尾号 ' + escAttr(String(saved.key).slice(-4)) + '），讲解 / 调音 / 助手走这个密钥。' : '未填写：讲解、调音、助手用离线说明。DeepSeek、通义千问都有免费额度。') + '</p>' +
       '</div></div>' +
       '<p class="mt-2 px-1 text-[13px] text-neutral-400">密钥只保存在这台手机里，不会上传；换手机要重新填。密钥留空点保存就是清除。</p>' +
-      '<p class="mt-1 px-1 text-[13px] text-neutral-400">不用开 VPN 也能用：选 DeepSeek、通义千问、智谱 GLM、硅基流动这四个国内接口，登录、搜歌、播歌、AI、翻译都直连。标“需 VPN”的 Gemini、GitHub Models、OpenAI、Pollinations 在国内要开 VPN 才能连上；歌词翻译没填密钥时走谷歌，也要 VPN，填了密钥就走大模型翻译，不用 VPN。</p>';
+      '<p class="mt-1 px-1 text-[13px] text-neutral-400">不用开 VPN 也能用：选 DeepSeek、通义千问、智谱 GLM、硅基流动这四个国内接口，登录、搜歌、播歌、AI、翻译都直连。标“需 VPN”的 Gemini、GitHub Models、OpenAI、Pollinations 在国内要开 VPN 才能连上；歌词翻译没填密钥时走谷歌，也要 VPN，填了密钥就走大模型翻译，不用 VPN。</p>' +
+      '<p id=\"sy-ai-sf-note\" style=\"margin-top:8px;font-size:13px;color:#737373\"></p>';
     var status = wrap.querySelector("#sy-ai-status");
+    // 2.9.17：硅基流动注册说明——必须放在 innerHTML 赋值之后（#sy-ai-preset
+    // 在 innerHTML 里），否则 querySelector 是 null，整个卡片建不出来。
+    var sfNote = wrap.querySelector("#sy-ai-sf-note");
+    var refreshSfNote = function () {
+      if (!sfNote) return;
+      var nm = wrap.querySelector("#sy-ai-preset").value;
+      if (nm === "硅基流动") sfNote.textContent = "硅基流动：去 siliconflow.cn 注册（短信登录 → API 密钥页新建 key → 实名认证 → 支付宝/微信充值）。快答走免费小模型 " + SYAI_SF_FAST_MODEL + "，讲解走 " + SYAI_SF_DEEP_MODEL + "（约 ¥0.45 输入 / ¥1.35 输出每百万 token，价格以官网为准）。没填硅基流动的 key，就用回原来的密钥，不会断。";
+      else sfNote.textContent = "";
+    };
+    wrap.querySelector("#sy-ai-preset").addEventListener("change", refreshSfNote);
+    refreshSfNote();
     var apiSwitch = wrap.querySelector("#sy-ai-api-switch");
     var apiStatus = wrap.querySelector("#sy-ai-api-status");
     var refreshApiSwitch = function () {
@@ -8913,13 +9165,14 @@ function hideLyricBgUI() {
             if (id === "shiyin-fx-tier-card" || id === "shiyin-rhythm-fluid-card") return "外观与显示";
             if (id === "shiyin-ai-skin-card") return "外观与显示";
             if (id === "shiyin-ai-bold-card") return "AI 助手";
+            if (id === "shiyin-ai-engines-card") return "AI 助手";
             if (id === "shiyin-wordcal-card") return "歌词设置";
             if (id === "shiyin-lyric-extra-card" || id === "shiyin-xmas-card") return "歌词设置";
             if (id === "shiyin-ai-key-card" || id === "shiyin-hotupdate-card") return "AI 助手";
             return "";
           };
           var cat = settingsCategory();
-          ["shiyin-smartfx-card", "shiyin-xfade-card", "shiyin-fx-tier-card", "shiyin-rhythm-fluid-card", "shiyin-wordcal-card", "shiyin-ai-key-card", "shiyin-hotupdate-card", "shiyin-lyric-extra-card", "shiyin-xmas-card", "shiyin-ai-skin-card", "shiyin-ai-bold-card"].forEach(function (id) {
+          ["shiyin-smartfx-card", "shiyin-xfade-card", "shiyin-fx-tier-card", "shiyin-rhythm-fluid-card", "shiyin-wordcal-card", "shiyin-ai-key-card", "shiyin-hotupdate-card", "shiyin-lyric-extra-card", "shiyin-xmas-card", "shiyin-ai-skin-card", "shiyin-ai-bold-card", "shiyin-ai-engines-card"].forEach(function (id) {
             var el = document.getElementById(id);
             if (el && cat !== homeCat(id)) { try { el.remove(); } catch (e) {} }
           });
@@ -8942,6 +9195,12 @@ function hideLyricBgUI() {
         if (!document.getElementById("shiyin-hotupdate-card")) {
           var aiCard = document.getElementById("shiyin-ai-key-card");
           if (aiCard && aiCard.parentNode) aiCard.parentNode.insertBefore(buildHotUpdateCard(), aiCard.nextSibling);
+        }
+        if (!document.getElementById("shiyin-ai-engines-card")) {
+          if (settingsCategory() === "AI 助手") {
+            var engAnchor = document.getElementById("shiyin-ai-bold-card") || document.getElementById("shiyin-ai-key-card");
+            if (engAnchor && engAnchor.parentNode) engAnchor.parentNode.insertBefore(buildAiEnginesCard(), engAnchor.nextSibling);
+          }
         }
         // 2.9.6：智能音效卡搬到“音效设置”分类、“AI 调音”卡后面——
         // 以前在“外观与显示”里，用户在音效设置里根本找不到。
@@ -9894,7 +10153,7 @@ function hideLyricBgUI() {
       llmNonStream: function (prompt, opts) { return callLLMNonStream(String(prompt || ""), opts || { maxTokens: 200, temperature: 0.5 }); },
       llmStream: function (prompt, opts) { return callLLMStream(String(prompt || ""), opts || { maxTokens: 200, temperature: 0.5 }, null); },
       llmStreamTokens: function (prompt, opts) { var toks = []; var t0 = Date.now(); var firstAt = 0; return callLLMStream(String(prompt || ""), opts || { maxTokens: 200, temperature: 0.5 }, function (c) { if (!firstAt) firstAt = Date.now(); toks.push(c); }).then(function (full) { return { full: full, tokens: toks, firstTokenMs: firstAt ? firstAt - t0 : -1 }; }); },
-      aiSpeedStats: function () { var ft = syAiSpeed.firstTokenMs.slice(); var avg = ft.length ? Math.round(ft.reduce(function (a, b) { return a + b; }, 0) / ft.length) : -1; return { streamOk: syAiSpeed.streamOk, streamFail: syAiSpeed.streamFail, nonStreamFallback: syAiSpeed.nonStreamFallback, firstTokenMs: ft, avgFirstTokenMs: avg, cacheHits: syAiSpeed.cacheHits, warmRuns: syAiSpeed.warmRuns, warmHits: syAiSpeed.warmHits, fastReplies: syAiSpeed.fastReplies, llmCalls: window.__shiyinLlmCalls || 0 }; },
+      aiSpeedStats: function () { var ft = syAiSpeed.firstTokenMs.slice(); var avg = ft.length ? Math.round(ft.reduce(function (a, b) { return a + b; }, 0) / ft.length) : -1; return { streamOk: syAiSpeed.streamOk, streamFail: syAiSpeed.streamFail, nonStreamFallback: syAiSpeed.nonStreamFallback, firstTokenMs: ft, avgFirstTokenMs: avg, cacheHits: syAiSpeed.cacheHits, warmRuns: syAiSpeed.warmRuns, warmHits: syAiSpeed.warmHits, fastReplies: syAiSpeed.fastReplies, llmCalls: window.__shiyinLlmCalls || 0, sfFast: syAiSpeed.sfFast, sfDeep: syAiSpeed.sfDeep, kokoro: syKokoroStats, wordTime: syWordTimeStats(), fm: syFmStats() }; },
       fastReplyFor: function (msg) { return syAiFastReply(String(msg || ""), null, false); },
       warmStoryForId: function (id, name, artists) { return syAiWarmStoryById(id, name, artists); },
       storyWarmerTick: function () { return syAiStoryWarmerTick(); },
@@ -9910,6 +10169,8 @@ function hideLyricBgUI() {
       handleBlobDownload: handleBlobDownload,
       pausePlaybackNow: pausePlaybackNow,
       speakTextFallback: speakTextFallback,
+      speakText: speakTextImpl,
+      recRankSongs: syRecRankSongs,
       mergePartsAudio: mergePartsAudio,
       primeDeviceSpeech: primeDeviceSpeech,
       synthNeuralVoice: synthNeuralVoice,
@@ -9926,6 +10187,25 @@ function hideLyricBgUI() {
       settingsSnapshot: function () { return Actions.settingsSnapshot(); },
       callLLM: callLLM,
       callLLMStream: callLLMStream,
+      syAiModelFor: syAiModelFor,
+      sfModels: function () { return { fast: SYAI_SF_FAST_MODEL, deep: SYAI_SF_DEEP_MODEL }; },
+      wordTimeImport: syWordTimeImport,
+      wordTimeFor: syWordTimeFor,
+      wordTimeApply: syWordTimeApply,
+      wordTimeStats: syWordTimeStats,
+      kokoroVoiceFor: syKokoroVoiceFor,
+      kokoroStats: function () { return syKokoroStats; },
+      kokoroLoad: syKokoroLoad,
+      kokoroSpeakAll: syKokoroSpeakAll,
+      ttsEngine: syTtsEngine,
+      ttsSetEngine: syTtsSetEngine,
+      fmTrain: function (force) { return syFmTrain(!!force); },
+      fmScore: syFmScore,
+      fmStats: syFmStats,
+      fmSoundsLike: syFmSoundsLike,
+      clapImport: syClapImport,
+      clapSim: syClapSim,
+      clapVec: syClapVec,
     },
   };
 
@@ -9949,7 +10229,7 @@ function hideLyricBgUI() {
      仅本机可见，面板里写明。
    - AI 翻唱：没有神经网络变声模型，是 DSP 音高/共振峰变换 + 音色
      预设，面板里写明“AI 变声（DSP 音色变换），不是真人翻唱”。 */
-var SYAI299_VERSION = "2.9.16";
+var SYAI299_VERSION = "2.9.17";
 var SYAI299_STORE = "shiyin-ai299-v1";
 
 /* ---- 共享：cookie / 搜索 / 歌单 ---- */
@@ -11717,7 +11997,7 @@ try {
    - LLM 一律走用户自己的大模型密钥（callLLM）；没填密钥时需要出主
      意的功能都有本地规则兜底，照样出真结果，只是不如 LLM 会说话；
      绝不用本地规则冒充 AI。 */
-var SYAI299B_VERSION = "2.9.16";
+var SYAI299B_VERSION = "2.9.17";
 var SYAI299B_STORE = "shiyin-ai299b-v1";
 var SYAI299B_EQ_FREQS = [31, 62, 125, 250, 500, 1000, 2000, 4000, 8000, 16000];
 
@@ -12957,7 +13237,7 @@ homeStripPresent: function () { return!!document.getElementById("sy-ai299b-home"
      记）；记录没攒够就如实说，不编历史。
    - LLM 一律走用户自己的大模型密钥；没密钥时有本地规则兜底，绝不用
      本地规则冒充 AI。 */
-var SYAI299C_VERSION = "2.9.16";
+var SYAI299C_VERSION = "2.9.17";
 var SYAI299C_STORE = "shiyin-ai299c-v1";
 function syAi299cStore() {
   try { var v = JSON.parse(localStorage.getItem(SYAI299C_STORE) || "null"); if (v && typeof v === "object") return v; } catch (e) {}
@@ -14895,7 +15175,7 @@ function syAiSkinTick(force) {
       if (loadAiKey() && syAiSkinState.llmTriedFor !== key) {
         syAiSkinState.llmTriedFor = key;
         var prompt = "你是拾音的 AI 皮肤助手。只输出一个 JSON，不要解释：{\"mood\":\"gentle\"}。mood 只能是 gentle、fiery、sad、sweet、night、bright、epic、folk 中的一个，分别对应抒情温柔、燃/热血、悲伤沉静、甜蜜轻快、夜晚深邃、轻快明亮、史诗大气、民谣清新。根据下面这首歌的歌词判断情绪风格。歌名：" + selfName + "，歌手：" + (selfArtists || "未知") + "。歌词（前 24 行）：\n" + (lyricDom || "(没拿到歌词，只按歌名判断)");
-        Promise.race([callLLM(prompt, { maxTokens: 80, timeoutMs: 8000, temperature: 0.2 }), sleep(9000).then(function () { throw new Error("timeout"); })]).then(function (txt) {
+        Promise.race([callLLM(prompt, { maxTokens: 80, timeoutMs: 8000, temperature: 0.2, modelKind: "fast" }), sleep(9000).then(function () { throw new Error("timeout"); })]).then(function (txt) {
           var m3 = syAiSkinParseLLM(txt);
           if (!m3) return;
           var curK2 = "";
@@ -15221,6 +15501,92 @@ function syAiBoldStateText() {
   if (syAiBoldQuiet()) return "现在：AI 安静着，不会主动推歌、推歌单。";
   return "现在：" + syAiBoldLevelName() + "档" + (syAiBoldLevel() === "mild" ? "，AI 等你点才动。" : "，AI 会主动推歌、推歌单、敢推冷门。");
 }
+  /* ============ 2.9.17 AI 引擎设置卡片 ============ */
+  function buildAiEnginesCard() {
+    var wrap = document.createElement("div");
+    wrap.className = "sy-card";
+    wrap.id = "shiyin-ai-engines-card";
+    wrap.innerHTML =
+      '<h3>AI 引擎</h3>' +
+      '<p style="font-size:13px;color:#737373">四个新引擎都在这儿管。每一项都是小范围实测先行，确认好再铺开；要花钱、要自己注册填 key 的地方，都写明了。</p>' +
+      '<h4 style="margin:12px 0 4px">硅基流动（流式 AI）</h4>' +
+      '<p style="font-size:13px">AI 回复改走硅基流动的真流式，首字更快。快答（打招呼、意图判断）走免费小模型 <b>' + SYAI_SF_FAST_MODEL + '</b>；讲解、故事走 <b>' + SYAI_SF_DEEP_MODEL + '</b>（约 ¥0.45 输入 / ¥1.35 输出每百万 token）。密钥在上面“大模型密钥”里选“硅基流动”粘贴；没填就用回原来的密钥，不会断。去 siliconflow.cn 注册、实名、充值。</p>' +
+      '<h4 style="margin:12px 0 4px">讲解声音（Kokoro-82M）</h4>' +
+      '<p style="font-size:13px">Kokoro-82M 是 82M 参数的真人声，CPU 就能跑，不用 key、不按量付费。Windows 上首次下载模型约 90MB，之后缓存。只用预设音色，绝不克隆任何真人歌手的声音。</p>' +
+      '<p id="sy-eng-tts-note" style="font-size:13px;color:#737373"></p>' +
+      '<div style="display:flex;gap:8px;align-items:center;margin-top:6px">' +
+        '<label style="font-size:13px">讲解声音</label>' +
+        '<select id="sy-eng-tts" style="flex:1;padding:8px;border-radius:8px">' +
+          '<option value="edge">Edge 神经语音（默认）</option>' +
+          '<option value="kokoro">Kokoro-82M 真人声</option>' +
+        '</select>' +
+      '</div>' +
+      '<h4 style="margin:12px 0 4px">逐字时间（实测）</h4>' +
+      '<p style="font-size:13px">以前逐字是估算的，现在改成实测：在 Windows 电脑上用 tools/lyric-align-batch（faster-whisper + lyric-align）离线批量算好每首歌每个词的时间，导成 JSON 再导入这里。播放时有实测表就用实测的，没有就回落到原来的逐字/估算。只对你已付费可听的歌做这件事。</p>' +
+      '<p id="sy-eng-wt-line" style="font-size:13px"></p>' +
+      '<div style="display:flex;gap:8px;margin-top:6px">' +
+        '<button id="sy-eng-wt-import" style="flex:1;padding:8px;border-radius:8px">导入逐字时间 JSON</button>' +
+        '<input id="sy-eng-wt-file" type="file" accept=".json,application/json" style="display:none">' +
+      '</div>' +
+      '<h4 style="margin:12px 0 4px">精准推荐（LightFM + CLAP）</h4>' +
+      '<p style="font-size:13px">推荐改成 LightFM 混合推荐（按口味）加 CLAP 声音向量（按声音像），用你自己的听歌历史（播放、收藏、跳过、不喜欢）训练，冷门歌也能推。没有全网曲库数据，只能在播放器知道的歌里推得更准、更大胆。</p>' +
+      '<p id="sy-eng-fm-line" style="font-size:13px"></p>' +
+      '<div style="display:flex;gap:8px;margin-top:6px">' +
+        '<button id="sy-eng-fm-retrain" style="flex:1;padding:8px;border-radius:8px">重新训练推荐模型</button>' +
+      '</div>' +
+      '<div style="display:flex;gap:8px;margin-top:6px">' +
+        '<button id="sy-eng-clap-import" style="flex:1;padding:8px;border-radius:8px">导入 CLAP 声音向量 JSON</button>' +
+        '<input id="sy-eng-clap-file" type="file" accept=".json,application/json" style="display:none">' +
+      '</div>';
+    var ttsSel = wrap.querySelector("#sy-eng-tts");
+    ttsSel.value = syTtsEngine();
+    var ttsNote = wrap.querySelector("#sy-eng-tts-note");
+    var refreshTtsNote = function () {
+      if (ttsSel.value === "kokoro") ttsNote.textContent = "Kokoro 目前只读英文段落：官方 kokoro-js 1.2.1 的音色表只有英文音色（af_heart/af_bella 等），中文/日文音色它还不认。中文/日文段落仍走 Edge 神经语音；加载失败也回落到 Edge，不影响说话。";
+      else ttsNote.textContent = "";
+    };
+    ttsSel.addEventListener("change", function () { syTtsSetEngine(ttsSel.value); refreshTtsNote(); });
+    refreshTtsNote();
+    var wtLine = wrap.querySelector("#sy-eng-wt-line");
+    var refreshWt = function () { var st = syWordTimeStats(); wtLine.textContent = st.count ? ("已实测 " + st.count + " 首（最近：" + st.songs.map(function (x) { return x.name || x.id; }).join("、") + "）") : "还没导入实测逐字时间。"; };
+    refreshWt();
+    wrap.querySelector("#sy-eng-wt-import").addEventListener("click", function () { wrap.querySelector("#sy-eng-wt-file").click(); });
+    wrap.querySelector("#sy-eng-wt-file").addEventListener("change", function (ev) {
+      var f = ev.target.files && ev.target.files[0];
+      if (!f) return;
+      var r = new FileReader();
+      r.onload = function () {
+        try {
+          var res = syWordTimeImport(JSON.parse(r.result));
+          wtLine.textContent = "导入完成：新增 " + res.added + " 首，更新 " + res.updated + " 首，跳过 " + res.skipped + " 条，库里共 " + res.total + " 首。";
+        } catch (e) { wtLine.textContent = "导入失败：文件不是正确的 JSON。"; }
+      };
+      r.readAsText(f);
+      ev.target.value = "";
+    });
+    var fmLine = wrap.querySelector("#sy-eng-fm-line");
+    var refreshFm = function () { var st = syFmStats(); fmLine.textContent = st.trained ? ("已训练：正样本 " + st.pos + "、负样本 " + st.neg + "、特征 " + st.feats + " 个；CLAP 声音向量 " + st.clapSongs + " 首。") : "还没训练出推荐模型（听几首歌、点几个喜欢/不喜欢之后就有）。"; };
+    refreshFm();
+    wrap.querySelector("#sy-eng-fm-retrain").addEventListener("click", function () {
+      var m = syFmTrain(true);
+      fmLine.textContent = m ? ("重新训练完成：正样本 " + m.pos + "、负样本 " + m.neg + "、特征 " + m.feats + " 个。") : "训练失败（先听几首歌再试）。";
+    });
+    wrap.querySelector("#sy-eng-clap-import").addEventListener("click", function () { wrap.querySelector("#sy-eng-clap-file").click(); });
+    wrap.querySelector("#sy-eng-clap-file").addEventListener("change", function (ev) {
+      var f = ev.target.files && ev.target.files[0];
+      if (!f) return;
+      var r = new FileReader();
+      r.onload = function () {
+        try {
+          var res = syClapImport(JSON.parse(r.result));
+          fmLine.textContent = "声音向量导入完成：新增 " + res.added + " 首，跳过 " + res.skipped + " 条，库里共 " + res.total + " 首。";
+        } catch (e) { fmLine.textContent = "导入失败：文件不是正确的 JSON。"; }
+      };
+      r.readAsText(f);
+      ev.target.value = "";
+    });
+    return wrap;
+  }
 function buildAiBoldCard() {
   var wrap = document.createElement("div");
   wrap.className = "mb-5";
@@ -15771,6 +16137,164 @@ function syRecProfile(force) {
 // 风格合拍 +2/+1，年代合拍 +1，现在这个时段常听的 +1；
 // 跳过/不喜欢的扣分（不喜欢的歌直接排除，歌手 −2）；
 // 昨天推过的今天 −2，前天 −1；同分按日期种子轮换（每天顺序不一样）。
+/* ============ 2.9.17 精准推荐：LightFM + CLAP ============
+   用户 2026-12-18 选了“全套都要”里的第四项。推荐改成两层：
+   (1) LightFM 式混合推荐：用户向量 + 每个内容特征（歌手、风格、年代、
+   语言）一个向量；正样本（喜欢/循环 3 次以上/常听）拉近，负样本（不喜
+   欢/跳过）推远；新歌没人听过也能靠特征拿到分数，解决冷启动。只用本机
+   听歌记录训练，不上传；模型很小，存 localStorage（shiyin-reco-fm-v1，
+   1 小时内不重训）。这一层只在 syRecRankSongs 里加一个 ±2 以内的
+   nudge，不压过已有的喜欢/不喜欢/探索加分，不喜欢的歌上面已经排除了。
+   (2) CLAP 声音向量：电脑上用 tools/lyric-align-batch/clap_vec.py 给每
+   首歌算一个 512 维声音向量（LAION CLAP），导进来存在本机；有向量时
+   “听起来像”用余弦相似度算，没有就用风格/歌手/年代这些特征顶着。
+   向量只在本机，不上传。
+   诚实边界：没有任何全网曲库数据，推荐只能在播放器知道的歌（自己的歌
+   单、收藏、搜索结果）里排得更准、更大胆；推不出网易云全站的歌。 */
+var SY_FM_STORE = "shiyin-reco-fm-v1";
+var SY_CLAP_STORE = "shiyin-clap-v1";
+var SY_FM_DIM = 8;
+var syFmModelCache = null;
+var syFmModelAt = 0;
+function syFmFeatures(song) {
+  var feats = [];
+  var art = String((song && song.artists) || "").split("/")[0].trim();
+  if (art) feats.push("artist:" + art);
+  feats.push("style:" + syRecStyleOf(song && song.name, song && song.artists));
+  try { var lg = detectSongLanguage(String((song && song.name) || "") + " " + String((song && song.artists) || "")); if (lg && lg.label) feats.push("lang:" + lg.label); } catch (e) {}
+  var y = 0; try { var s0 = syRecLoad(); y = s0.years && song && song.id ? (s0.years[song.id] || 0) : 0; } catch (e) {}
+  if (y > 1970) feats.push("era:" + (Math.floor(y / 10) * 10) + "s");
+  return feats;
+}
+function syFmInitVec(seed) { var v = []; var x = seed || 1; for (var i = 0; i < SY_FM_DIM; i++) { x = (Math.imul(x, 1103515245) + 12345) & 0x7fffffff; v.push(((x / 0x7fffffff) - 0.5) * 0.2); } return v; }
+function syFmDot(a, b) { var s = 0; for (var i = 0; i < SY_FM_DIM; i++) s += (a[i] || 0) * (b[i] || 0); return s; }
+function syFmTrain(force) {
+  try {
+    if (!force && syFmModelCache && Date.now() - syFmModelAt < 3600000) return syFmModelCache;
+    var log = null; try { log = syAiLogLoad(); } catch (e) {}
+    var plays = (log && log.plays) || [];
+    var rec = null; try { rec = syRecLoad(); } catch (e) {}
+    var pos = [], neg = [];
+    plays.forEach(function (p) {
+      var sg = { id: p.id || 0, name: p.name, artists: p.artists || "" };
+      var key = p.name + "|" + (p.artists || "");
+      if (rec && rec.dislikes && rec.dislikes[key]) { neg.push(sg); return; }
+      if ((p.count || 0) >= 3 || (rec && rec.likes && rec.likes[key])) pos.push(sg);
+      else if ((p.count || 0) === 1 && Date.now() - (p.last || 0) > 30 * 86400000) neg.push(sg);
+    });
+    if (rec && rec.likes) Object.keys(rec.likes).forEach(function (k) { if (k.indexOf("artist:") !== 0) { var parts = k.split("|"); pos.push({ id: 0, name: parts[0] || "", artists: parts[1] || "" }); } });
+    var samples = [];
+    pos.forEach(function (sg) { samples.push({ sg: sg, y: 1, fs: syFmFeatures(sg) }); });
+    neg.forEach(function (sg) { samples.push({ sg: sg, y: -1, fs: syFmFeatures(sg) }); });
+    var u = syFmInitVec(1234567);
+    var F = {}, b = {};
+    samples.forEach(function (sm) { sm.fs.forEach(function (f) { if (!F[f]) { F[f] = syFmInitVec(97 + f.length * 131 + (f.charCodeAt(0) || 0)); b[f] = 0; } }); });
+    var avgVec = function (fs) { var v = []; for (var i = 0; i < SY_FM_DIM; i++) { var s2 = 0; fs.forEach(function (f) { s2 += F[f][i]; }); v.push(fs.length ? s2 / fs.length : 0); } return v; };
+    var avgBias = function (fs) { var s3 = 0; fs.forEach(function (f) { s3 += b[f] || 0; }); return fs.length ? s3 / fs.length : 0; };
+    var lr = 0.05, epochs = 3;
+    for (var ep = 0; ep < epochs; ep++) {
+      samples.forEach(function (sm) {
+        var iv = avgVec(sm.fs);
+        var sc = syFmDot(u, iv) + avgBias(sm.fs);
+        var p = 1 / (1 + Math.exp(-sc));
+        var g = p - (sm.y > 0 ? 1 : 0);
+        var n = Math.max(1, sm.fs.length);
+        for (var i = 0; i < SY_FM_DIM; i++) {
+          var uOld = u[i];
+          u[i] -= lr * (g * iv[i] + 0.01 * u[i]);
+          sm.fs.forEach(function (f) { F[f][i] -= lr * (g * uOld / n + 0.01 * F[f][i]); });
+        }
+        sm.fs.forEach(function (f) { b[f] -= lr * (g / n + 0.01 * (b[f] || 0)); });
+      });
+    }
+    var model = { u: u, F: F, b: b, at: Date.now(), pos: pos.length, neg: neg.length, feats: Object.keys(F).length };
+    syFmModelCache = model; syFmModelAt = Date.now();
+    try { localStorage.setItem(SY_FM_STORE, JSON.stringify(model)); } catch (e) {}
+    return model;
+  } catch (e) { return null; }
+}
+function syFmEnsureTrained() {
+  try {
+    if (syFmModelCache && Date.now() - syFmModelAt < 3600000) return syFmModelCache;
+    var raw = null; try { raw = JSON.parse(localStorage.getItem(SY_FM_STORE) || "null"); } catch (e) {}
+    if (raw && raw.u && Date.now() - (raw.at || 0) < 3600000) { syFmModelCache = raw; syFmModelAt = Date.now(); return raw; }
+    return syFmTrain(false);
+  } catch (e) { return null; }
+}
+function syFmScore(song, model) {
+  try {
+    model = model || syFmEnsureTrained();
+    if (!model || !model.u) return { score: 0, cold: true, soundsLike: 0 };
+    var fs = syFmFeatures(song);
+    var v = []; for (var i = 0; i < SY_FM_DIM; i++) { var s2 = 0; fs.forEach(function (f) { if (model.F[f]) s2 += model.F[f][i]; }); v.push(fs.length ? s2 / fs.length : 0); }
+    var sc = syFmDot(model.u, v);
+    var bb = 0; fs.forEach(function (f) { bb += (model.b && model.b[f]) || 0; }); if (fs.length) sc += bb / fs.length;
+    var cold = true;
+    try { var log = syAiLogLoad(); (log.plays || []).forEach(function (p) { if ((song.id && p.id === song.id) || p.name === song.name) cold = false; }); } catch (e) {}
+    return { score: Math.max(-2, Math.min(2, sc)), cold: cold, soundsLike: 0 };
+  } catch (e) { return { score: 0, cold: true, soundsLike: 0 }; }
+}
+function syClapLoad() { try { var v = JSON.parse(localStorage.getItem(SY_CLAP_STORE) || "null"); if (v && v.vecs) return v; } catch (e) {} return { vecs: {}, order: [] }; }
+function syClapSave(s) { try { localStorage.setItem(SY_CLAP_STORE, JSON.stringify(s)); } catch (e) {} }
+function syClapImport(data) {
+  var added = 0, skipped = 0;
+  try {
+    var s = syClapLoad();
+    Object.keys(data || {}).forEach(function (k) {
+      var id = Number(k); var arr = data[k];
+      if (!(id > 0) || !Array.isArray(arr) || arr.length < 8) { skipped++; return; }
+      var vec = arr.map(function (x) { return Number(x) || 0; });
+      var n = 0; vec.forEach(function (x) { n += x * x; }); n = Math.sqrt(n) || 1;
+      vec = vec.map(function (x) { return Math.round((x / n) * 10000) / 10000; });
+      var buf = new ArrayBuffer(vec.length * 4); var fv = new Float32Array(buf);
+      vec.forEach(function (x, i) { fv[i] = x; });
+      var bytes = new Uint8Array(buf); var bin = "";
+      for (var i = 0; i < bytes.length; i += 8192) bin += String.fromCharCode.apply(null, bytes.subarray(i, i + 8192));
+      if (!s.vecs[id]) added++;
+      s.vecs[id] = { b64: btoa(bin), dim: vec.length };
+      var oi = s.order.indexOf(id); if (oi >= 0) s.order.splice(oi, 1); s.order.push(id);
+    });
+    while (s.order.length > 50) { var old = s.order.shift(); try { delete s.vecs[old]; } catch (e) {} }
+    syClapSave(s);
+  } catch (e) {}
+  return { added: added, skipped: skipped, total: Object.keys(syClapLoad().vecs).length };
+}
+function syClapVec(id) {
+  try {
+    var s = syClapLoad(); var e = s.vecs[Number(id)]; if (!e || !e.b64) return null;
+    var bin = atob(e.b64); var buf = new ArrayBuffer(bin.length); var bytes = new Uint8Array(buf);
+    for (var i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    return new Float32Array(buf);
+  } catch (e2) { return null; }
+}
+function syClapSim(idA, idB) {
+  var a = syClapVec(idA), b = syClapVec(idB);
+  if (!a || !b || a.length !== b.length) return null;
+  var d = 0; for (var i = 0; i < a.length; i++) d += a[i] * b[i];
+  return Math.max(-1, Math.min(1, d));
+}
+function syFmSoundsLike(seedSong, candidates) {
+  // 有 CLAP 向量：按余弦排；没有：按特征重合排。返回同一形状的数组。
+  try {
+    var seedId = seedSong && seedSong.id;
+    var scored = (candidates || []).map(function (sg, i) {
+      var sim = (seedId && sg.id) ? syClapSim(seedId, sg.id) : null;
+      if (sim != null) return { s: sg, i: i, sim: sim, why: "听起来像（声音向量）" };
+      var fs = syFmFeatures(seedSong || {}), ft = syFmFeatures(sg);
+      var overlap = 0; fs.forEach(function (f) { if (ft.indexOf(f) >= 0) overlap++; });
+      return { s: sg, i: i, sim: overlap / Math.max(1, fs.length), why: "风格/歌手/年代像" };
+    });
+    scored.sort(function (a, b) { return b.sim - a.sim; });
+    return scored.map(function (x) { x.s._soundsLike = Math.round(x.sim * 100) / 100; x.s._soundsWhy = x.why; return x.s; });
+  } catch (e) { return candidates || []; }
+}
+function syFmStats() {
+  try {
+    var m = syFmEnsureTrained();
+    var cl = syClapLoad();
+    return { trained: !!m, at: m ? m.at : 0, pos: m ? m.pos : 0, neg: m ? m.neg : 0, feats: m ? m.feats : 0, clapSongs: Object.keys(cl.vecs).length };
+  } catch (e) { return { trained: false, at: 0, pos: 0, neg: 0, feats: 0, clapSongs: 0 }; }
+}
 function syRecRankSongs(songs, opts) {
   try {
     if (!songs || !songs.length) return songs;
@@ -15789,6 +16313,8 @@ function syRecRankSongs(songs, opts) {
     if (prof && prof.hours && prof.hours[hour]) {
       Object.keys(prof.hours[hour]).forEach(function (k) { hourTop[k] = prof.hours[hour][k]; });
     }
+    var fmModel = null;
+    try { fmModel = syFmEnsureTrained(); } catch (e) {}
     var scored = songs.map(function (sg, i) {
       var key = (sg.name || "") + "|" + (sg.artists || "");
       var art = String(sg.artists || "").split("/")[0].trim();
@@ -15809,6 +16335,11 @@ function syRecRankSongs(songs, opts) {
       }
       // 2.9.14 推荐更敢：没听过的风格/歌手按档位加分，敢推出舒适区。
       var exB = syAiBoldExplore(sg, prof);
+      // 2.9.17 LightFM：混合推荐加分（夹在 ±2 以内，只 nudges，不压过
+      // 已有的喜欢/不喜欢/探索加分；不喜欢的歌上面已经 -100 排除了）。
+      var fm = null;
+      try { fm = syFmScore(sg, fmModel); } catch (e) {}
+      if (fm) { sc += fm.score; if (!why && fm.score >= 0.5) why = fm.cold ? "新面孔，但风格对你的味" : "越听越对味"; }
       if (exB > 0) { sc += exB; if (!why) why = exB >= 4 ? "冷门，但我赌你会喜欢" : "没听过这风格，敢试试？"; }
       if (s.likes[key]) { sc += 2; if (!why) why = "你点过喜欢"; }
       else if (art && s.likes["artist:" + art]) { sc += 1; if (!why) why = "你喜欢过" + art; }
@@ -15816,13 +16347,13 @@ function syRecRankSongs(songs, opts) {
       if (recY.indexOf(key) >= 0) sc -= 2;
       else if (recY2.indexOf(key) >= 0) sc -= 1;
       if (!why && sc > 0) why = "和你的口味很像";
-      return { s: sg, i: i, sc: sc, why: why, explore: exB > 0 };
+      return { s: sg, i: i, sc: sc, why: why, explore: exB > 0, fm: fm ? Math.round(fm.score * 100) / 100 : 0 };
     });
     scored.sort(function (a, b) {
       if (b.sc !== a.sc) return b.sc - a.sc;
       return syRecHash(today + "|" + b.s.name) - syRecHash(today + "|" + a.s.name);
     });
-    var out = scored.filter(function (x) { return x.sc > -100; }).map(function (x) { x.s._recWhy = x.why || ""; x.s._recScore = x.sc; x.s._recExplore = !!x.explore; return x.s; });
+    var out = scored.filter(function (x) { return x.sc > -100; }).map(function (x) { x.s._recWhy = x.why || ""; x.s._recScore = x.sc; x.s._recExplore = !!x.explore; x.s._recFm = x.fm || 0; return x.s; });
     // 2.9.12：全被不喜欢就返回空，不再把不喜欢的歌偷偷塞回来。
     return out;
   } catch (e) { return songs; }
