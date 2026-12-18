@@ -98,7 +98,7 @@
     });
   }
 
-  var BRIDGE_VERSION = "2.9.9";
+  var BRIDGE_VERSION = "2.9.10";
   // 2.9.3 的教训：APK 里打了旧网关（缺 /tts、/llm、/weapi），桥接层以为网关是好的，
   // 结果 AI 不会说话、相似歌手也坏了，探针还查不出来（探针测的是 Linux 网关）。
   // 从 2.9.4 起，桥接层读网关的 /ping 版本，低于这个数就明说版本太旧。
@@ -7504,9 +7504,34 @@ function aiKaraokeResetForSong() { aiKaraokeHeld = {}; aiKaraokeLang = {}; aiKar
   // 2.9.7/2.9.8 的旧默认地址（Muse 临时链接，2026-12-19 过期）：老用户
   // 本机存的若还是它，第一次启动就迁到上面的长期地址，不再去读死链。
   var HOTUPDATE_LEGACY_URL = "https://muse.ai/files/1362019150337749/1689842269267498/bq6ywql6qzye4bf1ljjifnzl/hotupdate-manifest-297.json";
+  var HOTUPDATE_BRIDGE_STORE = "shiyin-hotupdate-bridge-v1";
+  var HOTUPDATE_BRIDGE_META = "shiyin-hotupdate-bridge-meta-v1";
+  // 2.9.10：热更新不再只靠 Service Worker——用户手机（红米 K80 Pro，
+  // 2.9.9）上注册一直失败，设置里只写“还没注册上，先重启 App 再试”，
+  // 重启多少次都一样，等于热更新彻底死了。可能的原因：相对地址 "sw.js"
+  // 在嵌套路由下会解析成 404；启动时序里注册被导航打断（"The document
+  // is in an invalid state"）。修三处：
+  //  (1) 注册改走绝对地址 location.origin + "/sw.js"，不再怕嵌套路由；
+  //  (2) 失败最多重试 3 次（立刻、3 秒、8 秒），设置页打开和点“检查更新”
+  //      时也再试一次，不是一次失败就判死刑；
+  //  (3) SW 实在注册不上时改走本机直读：清单文件照常下载、验 SHA-256
+  //      后存进 localStorage，下次启动由 index.html 里的加载器直接跑
+  //      新桥，不用 SW、不重装 APK。回退就是清掉这两项。
+  var hotUpdateNoSW = false; // 仅供探针模拟“SW 注册不上”的手机
   var hotUpdateReg = null;
+  var hotUpdateRegPromise = null;
   var hotUpdateStatus = { registered: false, version: "", url: "", regError: "" };
-  function hotUpdateRegister() {
+  function hotUpdateSWUrl() {
+    try {
+      if (typeof location !== "undefined" && location.origin && location.origin !== "null") return location.origin + "/sw.js";
+    } catch (e) {}
+    return "sw.js";
+  }
+  function hotUpdateFallbackReady() {
+    try { return typeof localStorage !== "undefined" && !!localStorage; } catch (e) { return false; }
+  }
+  function hotUpdateRegister(quick) {
+    if (hotUpdateRegPromise) return hotUpdateRegPromise;
     try {
       hotUpdateStatus.url = localStorage.getItem(HOTUPDATE_URL_STORE) || "";
       // 2.9.9：本机存的是旧 Muse 临时地址就迁到 GitHub 长期地址（那条
@@ -7523,40 +7548,40 @@ function aiKaraokeResetForSong() { aiKaraokeHeld = {}; aiKaraokeLang = {}; aiKar
         hotUpdateStatus.url = HOTUPDATE_DEFAULT_URL;
       }
       hotUpdateStatus.version = localStorage.getItem(HOTUPDATE_VER_STORE) || "";
-      // 2.9.7：注册失败要留原因、还要重试一次——以前失败了就悄悄
-      // 返回 false，设置里只写“热更新未注册”，用户根本不知道为
-      // 什么。file:// 打开的页面（旧 Windows 版就是）没有 Service
-      // Worker，注册一定失败；新 Windows 版改走本地 http 服务，
-      // 手机走 Capacitor 的 https://localhost，都能注册。
-      if (!("serviceWorker" in navigator)) {
-        hotUpdateStatus.regError = "当前页面不是 http/https 打开的，Service Worker 不可用";
+      if (hotUpdateNoSW || !("serviceWorker" in navigator)) {
+        hotUpdateStatus.regError = hotUpdateNoSW ? "探针模拟：Service Worker 不可用" : "当前页面不是 http/https 打开的，Service Worker 不可用";
         return Promise.resolve(false);
       }
       var huTries = 0;
       var huAttempt = function () {
         huTries++;
-        return navigator.serviceWorker.register("sw.js").then(function (reg) {
+        return navigator.serviceWorker.register(hotUpdateSWUrl()).then(function (reg) {
           hotUpdateReg = reg;
           hotUpdateStatus.registered = true;
           hotUpdateStatus.regError = "";
           return true;
         }).catch(function (e) {
           hotUpdateStatus.regError = "注册 sw.js 失败" + (e && e.message ? "：" + e.message : "");
-          if (huTries < 2) return new Promise(function (res) { setTimeout(function () { huAttempt().then(res); }, 3000); });
+          if (!quick && huTries < 3) return new Promise(function (res) { setTimeout(function () { huAttempt().then(res); }, huTries === 1 ? 3000 : 8000); });
           return false;
         });
       };
+      var p;
       // 2.9.9：桥接层脚本是解析阻塞的，启动时文档还在解析中；此时调
       // register()，若紧接着发生一次导航（探针的二次加载就是），注册会
       // 以 "The document is in an invalid state" 失败。等解析完
       // （DOMContentLoaded）再注册，稳得多；真机上只晚一瞬间。
       if (typeof document !== "undefined" && document.readyState === "loading") {
-        return new Promise(function (res) {
+        p = new Promise(function (res) {
           var go = function () { try { document.removeEventListener("DOMContentLoaded", go); } catch (e) {} huAttempt().then(res); };
           try { document.addEventListener("DOMContentLoaded", go); } catch (e) { huAttempt().then(res); }
         });
+      } else {
+        p = huAttempt();
       }
-      return huAttempt();
+      hotUpdateRegPromise = p;
+      p.then(function () { hotUpdateRegPromise = null; }, function () { hotUpdateRegPromise = null; });
+      return p;
     } catch (e) { hotUpdateStatus.regError = String((e && e.message) || e); return Promise.resolve(false); }
   }
   function hotUpdateSW() {
@@ -7577,7 +7602,7 @@ function aiKaraokeResetForSong() { aiKaraokeHeld = {}; aiKaraokeLang = {}; aiKar
     } catch (e) { return false; }
   }
   function hotUpdateStatusFn() {
-    return { registered: hotUpdateStatus.registered, version: hotUpdateStatus.version, url: hotUpdateStatus.url, hasSW: !!hotUpdateSW(), regError: hotUpdateStatus.regError || "" };
+    return { registered: hotUpdateStatus.registered, version: hotUpdateStatus.version, url: hotUpdateStatus.url, hasSW: !!hotUpdateSW(), regError: hotUpdateStatus.regError || "", fallbackReady: hotUpdateFallbackReady(), noSW: hotUpdateNoSW || !("serviceWorker" in navigator) };
   }
   function sha256Hex(text) {
     try {
@@ -7593,7 +7618,8 @@ function aiKaraokeResetForSong() { aiKaraokeHeld = {}; aiKaraokeLang = {}; aiKar
   function hotUpdateCheck() {
     var url = hotUpdateStatus.url;
     if (!url) return Promise.resolve({ ok: false, message: "还没填热更新清单地址：设置里找到“热更新”那张卡，填上清单地址再检查。清单地址要放在能公开访问的地方（比如 GitHub Raw），没填就是关着的。" });
-    if (!hotUpdateStatus.registered) return Promise.resolve({ ok: false, message: "热更新还没注册上（这台设备不支持 Service Worker，或页面不是通过 http/https 打开的），先重启 App 再试。" });
+    // 2.9.10：SW 没注册上也不拦着检查——先拉清单、下载、验 SHA；有 SW
+    // 就走 SW 缓存，没有就走本机直读（存 localStorage，下次启动生效）。
     return fetch(url, { cache: "no-store" }).then(function (r) {
       if (!r.ok) throw new Error("manifest " + r.status);
       return r.json();
@@ -7601,7 +7627,10 @@ function aiKaraokeResetForSong() { aiKaraokeHeld = {}; aiKaraokeLang = {}; aiKar
       var ver = String((man && man.version) || "");
       var files = (man && man.files) || [];
       if (!ver || !files.length) throw new Error("manifest bad");
-      if (ver === hotUpdateStatus.version) return { ok: true, upToDate: true, version: ver, message: "已经是最新版（" + ver + "），不用更新。" };
+      // 当前版 = 上次热更新的版本，没热更新过就是内置桥的版本；相等就
+      // 不用下载（2.9.9 只比存量版本，新装 2.9.10 会把同版桥再下一遍）。
+      var cur = hotUpdateStatus.version || BRIDGE_VERSION;
+      if (ver === cur) return { ok: true, upToDate: true, version: ver, message: "已经是最新版（" + ver + "），不用更新。" };
       var jobs = files.map(function (f) {
         return fetch(String(f.url), { cache: "no-store" }).then(function (r) {
           if (!r.ok) throw new Error("file " + r.status);
@@ -7615,12 +7644,27 @@ function aiKaraokeResetForSong() { aiKaraokeHeld = {}; aiKaraokeLang = {}; aiKar
         });
       });
       return Promise.all(jobs).then(function (got) {
-        var sw = hotUpdateSW();
-        if (!sw) throw new Error("no sw");
-        sw.postMessage({ type: "sy-put", files: got });
+        // 探针模拟无 SW 时也走直读分支（真机上 SW 没注册时 controller 本来就是空的）。
+        var sw = hotUpdateNoSW ? null : hotUpdateSW();
+        if (sw) {
+          sw.postMessage({ type: "sy-put", files: got });
+        } else {
+          // 本机直读：只存桥接层文件（当前清单里只有它）；存不下就如实报错。
+          var saved = false;
+          for (var i = 0; i < got.length; i++) {
+            if (got[i].path === "shiyin-bridge.js") {
+              try {
+                localStorage.setItem(HOTUPDATE_BRIDGE_STORE, got[i].body);
+                localStorage.setItem(HOTUPDATE_BRIDGE_META, JSON.stringify({ version: ver, sha256: (files[i] && files[i].sha256) || "" }));
+                saved = true;
+              } catch (e) { throw new Error("本机存不下新版（" + (e && e.message ? e.message : "存储已满") + "）"); }
+            }
+          }
+          if (!saved) throw new Error("清单里没有桥接层文件");
+        }
         try { localStorage.setItem(HOTUPDATE_VER_STORE, ver); } catch (e) {}
         hotUpdateStatus.version = ver;
-        return { ok: true, updated: true, version: ver, message: "新版 " + ver + " 已下载，重启 App 就生效了。" };
+        return { ok: true, updated: true, version: ver, message: "新版 " + ver + " 已下载，重启 App 就生效了。" + (sw ? "" : "（本机直读更新）") };
       });
     }).catch(function (e) {
       return { ok: false, message: "更新没拉下来（" + (e && e.message ? e.message : "网络不通") + "），还是用现在的版本，重启 App 再试一次。" };
@@ -7630,6 +7674,8 @@ function aiKaraokeResetForSong() { aiKaraokeHeld = {}; aiKaraokeLang = {}; aiKar
     var sw = hotUpdateSW();
     if (sw) { try { sw.postMessage({ type: "sy-clear" }); } catch (e) {} }
     try { localStorage.removeItem(HOTUPDATE_VER_STORE); } catch (e) {}
+    try { localStorage.removeItem(HOTUPDATE_BRIDGE_STORE); } catch (e) {}
+    try { localStorage.removeItem(HOTUPDATE_BRIDGE_META); } catch (e) {}
     hotUpdateStatus.version = "";
     return { ok: true, message: "已回退到内置版，重启 App 就生效了。" };
   }
@@ -7643,7 +7689,7 @@ function aiKaraokeResetForSong() { aiKaraokeHeld = {}; aiKaraokeLang = {}; aiKar
       '<p class="text-[13px] font-medium text-neutral-500">热更新</p></div>' +
       '<div class="divide-y divide-neutral-100 overflow-hidden rounded-2xl bg-white shadow-sm">' +
       '<div class="px-4 py-3">' +
-      '<p style="font-size:13px;color:#111">当前版本：' + escHtml(st.version || "内置版") + (st.registered ? "" : "（热更新未注册" + (st.regError ? "：" + escHtml(st.regError) : "") + "）") + '</p>' +
+      '<p id="sy-hu-ver" style="font-size:13px;color:#111">当前版本：' + escHtml(st.version || "内置版") + (st.registered ? "" : (st.fallbackReady ? "（Service Worker 未注册，已改用本机直读更新，检查更新照常用）" : "（热更新未注册" + (st.regError ? "：" + escHtml(st.regError) : "") + "）")) + '</p>' +
       '<p style="margin-top:4px;font-size:13px;color:#737373">网站改了，软件不用重装 APK 就能跟上：网页内容、AI、歌词、界面都能热更新；原生插件、网关改了才要重装。清单地址是长期地址（GitHub Raw 公开仓库），已经填好了，检查更新就读它；想换可以自己改，软件不会自己乱联网。</p>' +
       '<input id="sy-hu-url" type="url" autocomplete="off" placeholder="清单地址（比如 GitHub Raw 的 manifest.json）" value="' + escAttr(st.url) + '" style="width:100%;height:38px;margin-top:8px;border:1px solid #e5e5e5;border-radius:10px;padding:0 10px;font-size:14px;color:#111" />' +
       '<div style="display:flex;gap:8px;margin-top:8px">' +
@@ -7654,23 +7700,45 @@ function aiKaraokeResetForSong() { aiKaraokeHeld = {}; aiKaraokeLang = {}; aiKar
       '</div></div>' +
       '<p class="mt-2 px-1 text-[13px] text-neutral-400">清单地址只存在这台手机里；没填就是关着的，不会自己联网。</p>';
     var status = wrap.querySelector("#sy-hu-status");
+    // 2.9.10：版本行要跟着注册状态实时变——之前只在建卡时写一次，注册
+    // 后来成功/失败了卡上还是旧字，用户看到的就是过期状态。每 2 秒刷
+    // 一次，卡被移除就停；检查/回退完成后也立刻刷一次。
+    var refreshHuVer = function () {
+      try {
+        var v = wrap.querySelector("#sy-hu-ver");
+        if (!v) return;
+        var s2 = hotUpdateStatusFn();
+        v.textContent = "当前版本：" + (s2.version || "内置版") + (s2.registered ? "" : (s2.fallbackReady ? "（Service Worker 未注册，已改用本机直读更新，检查更新照常用）" : "（热更新未注册" + (s2.regError ? "：" + s2.regError : "") + "）"));
+      } catch (e) {}
+    };
+    var huVerTimer = setInterval(function () {
+      if (!document.getElementById("shiyin-hotupdate-card")) { clearInterval(huVerTimer); return; }
+      refreshHuVer();
+    }, 2000);
     wrap.querySelector("#sy-hu-check").addEventListener("click", function () {
       var u = (wrap.querySelector("#sy-hu-url").value || "").trim();
       if (u && !hotUpdateSetUrl(u)) { status.textContent = "清单地址不对，要以 http:// 或 https:// 开头。"; return; }
       status.textContent = "正在检查更新…";
-      hotUpdateCheck().then(function (r) {
-        status.textContent = r.message;
-        // 2.9.9：检查失败也要弹提示，不能只写在卡片里悄悄过去——用户
-        // 点了“检查更新”，没反应就是静默失败。
-        if (r.ok && r.updated && window.__shiyinToast) window.__shiyinToast("新版已下载，重启 App 生效");
-        else if (!r.ok && window.__shiyinToast) window.__shiyinToast(r.message);
-      });
+      // 2.9.10：点检查时先再试一次注册（之前可能只是启动时序没赶上）；
+      // 注册不上也不拦，检查照常走本机直读。失败只写在这行字里，不再
+      // 弹大黑气泡盖住下面的内容（2.9.9 的气泡又大又不自动消失）。
+      var afterReg = function () {
+        hotUpdateCheck().then(function (r) {
+          status.textContent = r.message;
+          refreshHuVer();
+          if (r.ok && r.updated && window.__shiyinToast) window.__shiyinToast("新版已下载，重启 App 生效");
+        });
+      };
+      if (!hotUpdateStatus.registered) { try { hotUpdateRegister(true).then(afterReg); } catch (e) { afterReg(); } }
+      else afterReg();
     });
     wrap.querySelector("#sy-hu-back").addEventListener("click", function () {
       var r = hotUpdateRollback();
       status.textContent = r.message;
       if (window.__shiyinToast) window.__shiyinToast("已回退到内置版");
     });
+    // 2.9.10：打开设置就再试一次注册——启动那次可能只是时序没赶上。
+    if (!hotUpdateStatus.registered) { try { hotUpdateRegister(); } catch (e) {} }
     return wrap;
   }
 
@@ -9120,21 +9188,36 @@ function hideLyricBgUI() {
     try { setup293(); } catch (e) { /* ignore */ }
     setupBackButton();
     // 网页版自己的 toast 挂到 window 上后，桥接层复用它。
-    var tryToast = setInterval(function () {
-      if (window.__shiyinToast) { clearInterval(tryToast); return; }
-      // 网页版没有暴露 toast；用一个轻量提示兜底（只在需要时创建）。
-      window.__shiyinToast = function (msg) {
-        try {
-          var el = document.createElement("div");
-          el.textContent = msg;
-          el.style.cssText = "position:fixed;left:50%;bottom:96px;transform:translateX(-50%);z-index:99999;" +
-            "background:rgba(20,20,24,.92);color:#fff;font-size:13px;padding:8px 14px;border-radius:999px;pointer-events:none;";
-          document.body.appendChild(el);
-          setTimeout(function () { el.remove(); }, 2500);
-        } catch (e) { /* ignore */ }
-      };
-      clearInterval(tryToast);
-    }, 500);
+    // 2.9.10：提示气泡重做——2.9.9 的气泡没有宽度上限，长消息会撑成
+    // 一个盖住半屏的大黑椭圆（用户设置页截图：热更新失败那句长消息把
+    // AI 列表都盖住了），还可能叠好几个。现在：单个复用元素、最宽
+    // 86vw、小圆角、底部悬浮、2.8 秒自动消失、相同消息 4 秒内不重复弹。
+    var toastEl = null, toastTimer = null, toastLastMsg = "", toastLastAt = 0;
+    window.__shiyinToast = function (msg) {
+      try {
+        msg = String(msg == null ? "" : msg);
+        if (!msg) return;
+        var now = Date.now();
+        if (msg === toastLastMsg && now - toastLastAt < 4000) return;
+        toastLastMsg = msg; toastLastAt = now;
+        if (!toastEl || !toastEl.parentNode) {
+          toastEl = document.createElement("div");
+          toastEl.setAttribute("role", "status");
+          toastEl.style.cssText = "position:fixed;left:50%;bottom:96px;transform:translateX(-50%);z-index:99999;" +
+            "max-width:min(86vw,420px);box-sizing:border-box;background:rgba(20,20,24,.92);color:#fff;" +
+            "font-size:13px;line-height:1.5;text-align:center;padding:10px 16px;border-radius:12px;" +
+            "pointer-events:none;word-break:break-word;";
+          document.body.appendChild(toastEl);
+        }
+        toastEl.textContent = msg;
+        if (toastTimer) clearTimeout(toastTimer);
+        toastTimer = setTimeout(function () {
+          try { if (toastEl && toastEl.parentNode) toastEl.parentNode.removeChild(toastEl); } catch (e) {}
+          toastEl = null; toastTimer = null;
+        }, 2800);
+      } catch (e) { /* ignore */ }
+    };
+
     updateGwPill();
     gwLog("bridge " + BRIDGE_VERSION + " loaded");
   }
@@ -9279,6 +9362,10 @@ function hideLyricBgUI() {
       hotUpdateRollback: hotUpdateRollback,
       hotUpdateStatus: hotUpdateStatusFn,
       hotUpdateSetUrl: hotUpdateSetUrl,
+      hotUpdateRegister: hotUpdateRegister,
+      hotUpdateSWUrl: hotUpdateSWUrl,
+      hotUpdateSimulateNoSW: function (on) { hotUpdateNoSW = !!on; if (on) { hotUpdateStatus.registered = false; } return hotUpdateNoSW; },
+      hotUpdateFallbackKeys: function () { try { return { bridge: !!localStorage.getItem(HOTUPDATE_BRIDGE_STORE), meta: localStorage.getItem(HOTUPDATE_BRIDGE_META) || "" }; } catch (e) { return { bridge: false, meta: "" }; } },
       sweepMiniBar: sweepMiniBar,
       mediaNotifyPlugin: mediaNotifyPlugin,
       mediaNotifyReadSong: mediaNotifyReadSong,
@@ -9328,7 +9415,7 @@ function hideLyricBgUI() {
      仅本机可见，面板里写明。
    - AI 翻唱：没有神经网络变声模型，是 DSP 音高/共振峰变换 + 音色
      预设，面板里写明“AI 变声（DSP 音色变换），不是真人翻唱”。 */
-var SYAI299_VERSION = "2.9.9";
+var SYAI299_VERSION = "2.9.10";
 var SYAI299_STORE = "shiyin-ai299-v1";
 
 /* ---- 共享：cookie / 搜索 / 歌单 ---- */
@@ -11095,7 +11182,7 @@ try {
    - LLM 一律走用户自己的大模型密钥（callLLM）；没填密钥时需要出主
      意的功能都有本地规则兜底，照样出真结果，只是不如 LLM 会说话；
      绝不用本地规则冒充 AI。 */
-var SYAI299B_VERSION = "2.9.9";
+var SYAI299B_VERSION = "2.9.10";
 var SYAI299B_STORE = "shiyin-ai299b-v1";
 var SYAI299B_EQ_FREQS = [31, 62, 125, 250, 500, 1000, 2000, 4000, 8000, 16000];
 
@@ -12335,7 +12422,7 @@ homeStripPresent: function () { return!!document.getElementById("sy-ai299b-home"
      记）；记录没攒够就如实说，不编历史。
    - LLM 一律走用户自己的大模型密钥；没密钥时有本地规则兜底，绝不用
      本地规则冒充 AI。 */
-var SYAI299C_VERSION = "2.9.9";
+var SYAI299C_VERSION = "2.9.10";
 var SYAI299C_STORE = "shiyin-ai299c-v1";
 function syAi299cStore() {
   try { var v = JSON.parse(localStorage.getItem(SYAI299C_STORE) || "null"); if (v && typeof v === "object") return v; } catch (e) {}
