@@ -98,7 +98,7 @@
     });
   }
 
-  var BRIDGE_VERSION = "2.9.12";
+  var BRIDGE_VERSION = "2.9.13";
   // 2.9.3 的教训：APK 里打了旧网关（缺 /tts、/llm、/weapi），桥接层以为网关是好的，
   // 结果 AI 不会说话、相似歌手也坏了，探针还查不出来（探针测的是 Linux 网关）。
   // 从 2.9.4 起，桥接层读网关的 /ping 版本，低于这个数就明说版本太旧。
@@ -8785,13 +8785,14 @@ function hideLyricBgUI() {
  var m = muts[i];
  for (var a = 0; a < m.addedNodes.length; a++) {
  var n = m.addedNodes[a];
- if (n && n.nodeType === 1 && ((n.getAttribute && n.getAttribute("aria-label") === "更多操作") || (n.querySelector && n.querySelector('div[aria-label="更多操作"]')))) { setTimeout(sySheetDarkApply, 60); return;}
+ if (n && n.nodeType === 1 && ((n.getAttribute && n.getAttribute("aria-label") === "更多操作") || (n.querySelector && n.querySelector('div[aria-label="更多操作"]')))) { setTimeout(sySheetDarkApply, 60); setTimeout(syAiSkinSheetRows, 90); return;}
 }
 }
 } catch (e) {}
 });
  ob.observe(document.documentElement, { childList: true, subtree: true});
  setTimeout(sySheetDarkApply, 500);
+ setTimeout(syAiSkinSheetRows, 600);
 } catch (e) {}
 }
  // B3 放歌时讲解卡自动弹出：bundle 在切歌时自动把讲解卡打开。桥接层
@@ -8903,13 +8904,14 @@ function hideLyricBgUI() {
             if (id === "shiyin-smartfx-card") return "音效设置";
             if (id === "shiyin-xfade-card") return "播放设置";
             if (id === "shiyin-fx-tier-card" || id === "shiyin-rhythm-fluid-card") return "外观与显示";
+            if (id === "shiyin-ai-skin-card") return "外观与显示";
             if (id === "shiyin-wordcal-card") return "歌词设置";
             if (id === "shiyin-lyric-extra-card" || id === "shiyin-xmas-card") return "歌词设置";
             if (id === "shiyin-ai-key-card" || id === "shiyin-hotupdate-card") return "AI 助手";
             return "";
           };
           var cat = settingsCategory();
-          ["shiyin-smartfx-card", "shiyin-xfade-card", "shiyin-fx-tier-card", "shiyin-rhythm-fluid-card", "shiyin-wordcal-card", "shiyin-ai-key-card", "shiyin-hotupdate-card", "shiyin-lyric-extra-card", "shiyin-xmas-card"].forEach(function (id) {
+          ["shiyin-smartfx-card", "shiyin-xfade-card", "shiyin-fx-tier-card", "shiyin-rhythm-fluid-card", "shiyin-wordcal-card", "shiyin-ai-key-card", "shiyin-hotupdate-card", "shiyin-lyric-extra-card", "shiyin-xmas-card", "shiyin-ai-skin-card"].forEach(function (id) {
             var el = document.getElementById(id);
             if (el && cat !== homeCat(id)) { try { el.remove(); } catch (e) {} }
           });
@@ -8975,6 +8977,7 @@ function hideLyricBgUI() {
         refreshRhythmFluidCard();
         refreshWordCalCard();
         refreshLyricExtraCard();
+        try { refreshAiSkinCard(); } catch (e6s) {}
         try { refreshXmasCard(); } catch (e6c) {}
         try { refreshAiKaraokeCard(); } catch (e6b) {}
         if (!document.getElementById("shiyin-rhythm-fluid-card")) {
@@ -8985,6 +8988,15 @@ function hideLyricBgUI() {
               var genCard2 = settingsCardAnchor("常规");
               if (genCard2 && genCard2.parentNode) genCard2.parentNode.insertBefore(buildRhythmFluidCard(), genCard2);
             }
+          }
+        }
+        // 2.9.13 AI 皮肤与 AI 歌词卡：放在“外观与显示”分类、“特效性能”卡后面；
+        // 旧版 bundle 没有那张卡时插在“常规”卡前面（分类顶部），和特效卡同一套路。
+        if (!document.getElementById("shiyin-ai-skin-card")) {
+          if (settingsCategory() === "外观与显示") {
+            var aiSkinAnchor = settingsCardAnchor("特效性能");
+            if (aiSkinAnchor && aiSkinAnchor.parentNode) aiSkinAnchor.parentNode.insertBefore(buildAiSkinCard(), aiSkinAnchor.nextSibling);
+            else { var aiSkinGen = settingsCardAnchor("常规"); if (aiSkinGen && aiSkinGen.parentNode) aiSkinGen.parentNode.insertBefore(buildAiSkinCard(), aiSkinGen); }
           }
         }
         if (!document.getElementById("shiyin-wordcal-card")) {
@@ -9741,6 +9753,26 @@ function hideLyricBgUI() {
       heldGlowCap: function () { return HELD_GLOW_MAX_SCALE; },
       wordCalRafTicks: function () { return wordCalRafTicks; },
       proofreadRefill: syProofreadRefillLine,
+      syAiSkin: {
+        moods: function () { return Object.keys(SYAI_SKIN_MOODS); },
+        classify: syAiSkinClassify,
+        parseLLM: syAiSkinParseLLM,
+        state: function () { return { mood: syAiSkinState.mood, songKey: syAiSkinState.songKey, source: syAiSkinState.source, llmTriedFor: syAiSkinState.llmTriedFor, skinOn: syAiSkinOn(), lyricOn: syAiLyricOn(), ownsBg: syAiSkinOwnsBg(), paintBg: syAiSkinPaintBg() }; },
+        setSkin: syAiSkinSet,
+        setLyric: syAiLyricSet,
+        apply: syAiSkinApply,
+        clearBg: syAiSkinClearBg,
+        clearLyric: syAiSkinClearLyric,
+        tick: syAiSkinTick,
+        setForceBg: function (on) { syAiSkinTestForceBg = !!on; return syAiSkinTestForceBg; },
+        cacheRead: syAiSkinCacheRead,
+        cacheWrite: syAiSkinCacheWrite,
+        domLyric: syAiSkinDomLyric,
+        buildCard: buildAiSkinCard,
+        refreshCard: refreshAiSkinCard,
+        sheetRows: syAiSkinSheetRows,
+        reset: function () { try { syAiSkinState.mood = ""; syAiSkinState.songKey = ""; syAiSkinState.llmTriedFor = ""; localStorage.removeItem(SYAI_SKIN_CACHE); } catch (e) {} return true; },
+      },
       lyricExtraPrefs: lyricExtraPrefs,
       applyLyricExtra: applyLyricExtra,
       xfadeTailInfo: function () { return { tail: !!xfadeState.tail, tailFading: xfadeState.tailFading, warmGhost: !!(xfadeState.warmGhost && xfadeState.warmGhost.el), warmPlaying: !!(xfadeState.warmGhost && xfadeState.warmGhost.el && !xfadeState.warmGhost.el.paused), warmCt: (xfadeState.warmGhost && xfadeState.warmGhost.el) ? xfadeState.warmGhost.el.currentTime : null, dur: xfadeSongDuration() }; },
@@ -9858,7 +9890,7 @@ function hideLyricBgUI() {
      仅本机可见，面板里写明。
    - AI 翻唱：没有神经网络变声模型，是 DSP 音高/共振峰变换 + 音色
      预设，面板里写明“AI 变声（DSP 音色变换），不是真人翻唱”。 */
-var SYAI299_VERSION = "2.9.12";
+var SYAI299_VERSION = "2.9.13";
 var SYAI299_STORE = "shiyin-ai299-v1";
 
 /* ---- 共享：cookie / 搜索 / 歌单 ---- */
@@ -11625,7 +11657,7 @@ try {
    - LLM 一律走用户自己的大模型密钥（callLLM）；没填密钥时需要出主
      意的功能都有本地规则兜底，照样出真结果，只是不如 LLM 会说话；
      绝不用本地规则冒充 AI。 */
-var SYAI299B_VERSION = "2.9.12";
+var SYAI299B_VERSION = "2.9.13";
 var SYAI299B_STORE = "shiyin-ai299b-v1";
 var SYAI299B_EQ_FREQS = [31, 62, 125, 250, 500, 1000, 2000, 4000, 8000, 16000];
 
@@ -12865,7 +12897,7 @@ homeStripPresent: function () { return!!document.getElementById("sy-ai299b-home"
      记）；记录没攒够就如实说，不编历史。
    - LLM 一律走用户自己的大模型密钥；没密钥时有本地规则兜底，绝不用
      本地规则冒充 AI。 */
-var SYAI299C_VERSION = "2.9.12";
+var SYAI299C_VERSION = "2.9.13";
 var SYAI299C_STORE = "shiyin-ai299c-v1";
 function syAi299cStore() {
   try { var v = JSON.parse(localStorage.getItem(SYAI299C_STORE) || "null"); if (v && typeof v === "object") return v; } catch (e) {}
@@ -14248,6 +14280,7 @@ function syPolishCurrentSheet() {
 // 就返回，上一首歌的取色底还留在歌词页上（看着像新歌用了旧颜色）。
 // 现在回落到当前主题底色（暖暗 #171310 / 暖白 #f6f4f0），不再留旧色。
 function syPolishApplyBase(dark) {
+  if (syAiSkinOwnsBg()) return;
   try {
     var base = dark ? "#171310" : "#f6f4f0";
     syPolish.css = base; syPolish.rgb = null;
@@ -14284,6 +14317,8 @@ function syPolishTick() {
     syPolishSample(url, dark, function (css, rgb, err) {
       if (err) { syPolish.status = "fallback"; syPolish.lastErr = err; syPolishApplyBase(dark); return; }
       syPolish.css = css; syPolish.rgb = rgb; syPolish.status = "ok"; syPolish.lastErr = "";
+      // 2.9.13 AI 皮肤接管背景时，取色只记下来不铺（关 AI 皮肤后清 key 重铺）。
+      if (syAiSkinOwnsBg()) return;
       var o = syPolishCurrentOverlay();
       if (o) syPolishApplyTint(o);
       // 播放页 sheet 也跟色，但 bundle 自带渐变背景的主题不动（只改纯色底的）。
@@ -14372,6 +14407,356 @@ try {
 } catch (e) {}
 
 // ============================================================================
+
+// ============================================================================
+// 2.9.13 AI 皮肤 + AI 歌词（用户 2026-12-18 10:12 要求 + “可以主动开和关”）。
+// AI 读当前这首歌的歌词内容、情绪、风格，自动生成一套匹配的皮肤（配色、
+// 背景、光效、氛围）和歌词呈现形式（字体、字号、排版、动效、逐字高亮色），
+// 换歌自动换。歌词本身不变，只变呈现；逐字对齐、翻译、播放、音效不动。
+// 分层：本地分类立刻判（离线也行）→ 歌词/LLM 在后台精判（不堵）；没配
+// 密钥、判错、超时都保留本地结果。开关：设置 → 外观与显示 → “AI 皮肤
+// 与 AI 歌词”卡（两开关默认开，记 localStorage）；播放页“更多操作”菜单
+// 里也有两行快速开关。圣诞期（12 月 1–25 日）圣诞背景不动，AI 皮肤只换
+// 歌词样式和点缀色；圣诞过了自动恢复。
+// ============================================================================
+var SYAI_SKIN_MOODS = {
+  gentle: { label: "抒情温柔", bg1: "#4a2c33", bg2: "#1b1114", accent: "#f2b8c6", glow: "rgba(242,184,198,.35)", hl: "#ffe9d6", size: 19, lh: 1.55, ls: ".03em", anim: "sy-ai-lyr-gentle .6s ease both" },
+  fiery: { label: "燃 / 热血", bg1: "#5a1a12", bg2: "#1a0d08", accent: "#ff7a45", glow: "rgba(255,122,69,.4)", hl: "#ffd166", size: 21, lh: 1.4, ls: ".01em", anim: "sy-ai-lyr-fiery .3s cubic-bezier(.34,1.56,.64,1) both" },
+  sad: { label: "悲伤沉静", bg1: "#1f2a44", bg2: "#0d1119", accent: "#8fb4d9", glow: "rgba(143,180,217,.28)", hl: "#cfe0f2", size: 18, lh: 1.6, ls: ".04em", anim: "sy-ai-lyr-sad .9s ease both" },
+  sweet: { label: "甜蜜轻快", bg1: "#5c2e4d", bg2: "#221420", accent: "#ffb3d9", glow: "rgba(255,179,217,.35)", hl: "#ffe3f1", size: 19, lh: 1.5, ls: ".03em", anim: "sy-ai-lyr-sweet .45s cubic-bezier(.34,1.56,.64,1) both" },
+  night: { label: "夜晚深邃", bg1: "#141b3d", bg2: "#080a14", accent: "#9db4ff", glow: "rgba(157,180,255,.3)", hl: "#dfe7ff", size: 18, lh: 1.6, ls: ".035em", anim: "sy-ai-lyr-night 1s ease both" },
+  bright: { label: "轻快明亮", bg1: "#6b4a1f", bg2: "#241a0e", accent: "#ffd98a", glow: "rgba(255,217,138,.35)", hl: "#fff3d0", size: 20, lh: 1.45, ls: ".015em", anim: "sy-ai-lyr-bright .25s ease both" },
+  epic: { label: "史诗大气", bg1: "#3d2c12", bg2: "#120d05", accent: "#e8c268", glow: "rgba(232,194,104,.35)", hl: "#ffe9b0", size: 22, lh: 1.5, ls: ".05em", anim: "sy-ai-lyr-epic .5s ease both" },
+  folk: { label: "民谣清新", bg1: "#2c4636", bg2: "#0f1a13", accent: "#a8d5a2", glow: "rgba(168,213,162,.3)", hl: "#e2f2df", size: 18, lh: 1.65, ls: ".03em", anim: "sy-ai-lyr-folk .7s ease both" }
+};
+var SYAI_SKIN_ORDER = ["gentle", "fiery", "sad", "sweet", "night", "bright", "epic", "folk"];
+// 关键词打分：歌名/歌手命中一个词算 2 分（出现最多计 3 次），歌词命中算 1 分。
+// 词表尽量不重叠（“喜欢”只在甜蜜里用“喜欢你”，抒情用“爱你”），免得串味。
+var SYAI_SKIN_KEYS = {
+  gentle: ["温柔", "拥抱", "永远", "陪伴", "思念", "爱你", "心跳", "相守", "一生", "forever", "love", "gentle", "tender"],
+  fiery: ["燃烧", "热血", "战斗", "梦想", "奔跑", "不服", "力量", "火焰", "青春", "拼", "fire", "fight", "dream", "run", "burn"],
+  sad: ["眼泪", "哭", "离开", "孤独", "失去", "分手", "心碎", "再见", "后悔", "sad", "tears", "alone", "goodbye", "cry"],
+  sweet: ["甜", "可爱", "糖", "心动", "喜欢你", "宝贝", "小小", "sweet", "cute", "sugar"],
+  night: ["夜", "星空", "月亮", "星星", "晚安", "月光", "梦", "night", "stars", "moon", "dream"],
+  bright: ["阳光", "快乐", "夏天", "自由", "开心", "笑", "sun", "summer", "happy", "free", "smile", "sunshine"],
+  epic: ["天地", "命运", "史诗", "江山", "王者", "传奇", "风云", "epic", "destiny", "legend", "king"],
+  folk: ["故乡", "老家", "田野", "河流", "小镇", "远方", "妈妈", "家乡", "hometown", "river"]
+};
+var SYAI_SKIN_STORE = "shiyin:aiSkin";
+var SYAI_LYRIC_STORE = "shiyin:aiLyric";
+var SYAI_SKIN_CACHE = "shiyin-ai-skin-v1";
+var syAiSkinState = { mood: "", songKey: "", source: "", llmTriedFor: "" };
+var syAiSkinTestForceBg = false; // 探针用：圣诞期也允许画背景渐变，生产永远 false。
+
+function syAiSkinOn() { try { var v = localStorage.getItem(SYAI_SKIN_STORE); return v !== "0"; } catch (e) { return true; } }
+function syAiLyricOn() { try { var v = localStorage.getItem(SYAI_LYRIC_STORE); return v !== "0"; } catch (e) { return true; } }
+function syAiSkinCacheRead(key) {
+  try {
+    var c = JSON.parse(localStorage.getItem(SYAI_SKIN_CACHE) || "{}") || {};
+    var e = c[key];
+    if (e && Date.now() - e.at < 86400000 && SYAI_SKIN_MOODS[e.mood]) return e.mood;
+  } catch (e2) {}
+  return "";
+}
+function syAiSkinCacheWrite(key, mood) {
+  try {
+    var c = JSON.parse(localStorage.getItem(SYAI_SKIN_CACHE) || "{}") || {};
+    c[key] = { mood: mood, at: Date.now() };
+    var ks = Object.keys(c);
+    if (ks.length > 50) { ks.sort(function (a, b) { return (c[a].at || 0) - (c[b].at || 0); }); for (var i = 0; i < ks.length - 50; i++) delete c[ks[i]]; }
+    localStorage.setItem(SYAI_SKIN_CACHE, JSON.stringify(c));
+  } catch (e) {}
+}
+// 纯函数：歌名/歌手/歌词 → 情绪。没命中任何词就回抒情温柔（暖底最保险）。
+function syAiSkinClassify(name, artists, lyricText) {
+  try {
+    var title = String(name || "") + " " + String(artists || "");
+    var lyric = String(lyricText || "");
+    var best = "gentle", bestScore = 0;
+    SYAI_SKIN_ORDER.forEach(function (m) {
+      var sc = 0;
+      SYAI_SKIN_KEYS[m].forEach(function (kw) {
+        var k = String(kw).toLowerCase();
+        var t = title.toLowerCase(), l = lyric.toLowerCase();
+        var n = 0, idx = -1;
+        while ((idx = t.indexOf(k, idx + 1)) >= 0 && n < 3) n++;
+        sc += n * 2;
+        n = 0; idx = -1;
+        while ((idx = l.indexOf(k, idx + 1)) >= 0 && n < 3) n++;
+        sc += n;
+      });
+      if (sc > bestScore) { bestScore = sc; best = m; }
+    });
+    return best;
+  } catch (e) { return "gentle"; }
+}
+// LLM 精判只认这 8 个词里的一个，别的、空的、带解释的都不要。
+function syAiSkinParseLLM(text) {
+  try { var m = String(text || "").match(/"(gentle|fiery|sad|sweet|night|bright|epic|folk)"/); if (m) return m[1]; } catch (e) {}
+  return "";
+}
+// 圣诞期圣诞背景不动（除非探针强制）：这时 AI 皮肤不拥有背景，取色照常铺。
+function syAiSkinPaintBg() {
+  try { if (christmasActive() && !syAiSkinTestForceBg) return false; } catch (e) {}
+  return true;
+}
+function syAiSkinOwnsBg() {
+  try {
+    if (typeof syAiSkinState === "undefined" || !syAiSkinState) return false;
+    if (!syAiSkinOn() || !syAiSkinState.mood || !syAiSkinState.songKey) return false;
+    return syAiSkinPaintBg();
+  } catch (e) { return false; }
+}
+// 页面上已有的歌词 DOM（全屏歌词开着时才有）：不花流量，先拿它判。
+function syAiSkinDomLyric() {
+  try {
+    var els = document.querySelectorAll(".np-lyrics .np-lyric-main, .lyrics-in .np-lyric-main");
+    if (!els || !els.length) return "";
+    var parts = [];
+    for (var i = 0; i < els.length && parts.length < 24; i++) { var t = String(els[i].textContent || "").trim(); if (t) parts.push(t); }
+    return parts.join("\n");
+  } catch (e) { return ""; }
+}
+function syAiSkinApply(mood, songKey, source) {
+  try {
+    if (!SYAI_SKIN_MOODS[mood]) mood = "gentle";
+    syAiSkinState.mood = mood; syAiSkinState.songKey = songKey || ""; syAiSkinState.source = source || "";
+    var def = SYAI_SKIN_MOODS[mood];
+    var html = document.documentElement;
+    // AI 歌词：html 挂情绪类 + CSS 变量，歌词一渲染就按这套走；歌词文字本身不动。
+    if (syAiLyricOn()) {
+      try {
+        SYAI_SKIN_ORDER.forEach(function (m) { html.classList.remove("sy-ai-lyric-" + m); });
+        html.classList.add("sy-ai-lyric-" + mood);
+        html.style.setProperty("--sy-lyric-size", def.size + "px");
+        html.style.setProperty("--sy-lyric-lh", String(def.lh));
+        html.style.setProperty("--sy-lyric-ls", def.ls);
+        html.style.setProperty("--sy-lyric-hl", def.hl);
+        html.style.setProperty("--sy-lyric-glow", def.glow);
+        html.style.setProperty("--sy-lyric-anim", def.anim);
+        html.style.setProperty("--sy-lyric-accent", def.accent);
+      } catch (e) {}
+    }
+    // AI 皮肤：渐变写在 overlay / 播放页 sheet 的行内样式上，盖过封面取色纯色底。
+    if (syAiSkinOn() && syAiSkinPaintBg()) {
+      var grad = "linear-gradient(160deg, " + def.bg1 + " 0%, " + def.bg2 + " 100%)";
+      var ov = null, sh = null;
+      try { ov = syPolishCurrentOverlay(); } catch (e2) {}
+      try { sh = syPolishCurrentSheet(); } catch (e3) {}
+      if (ov) { try { ov.style.backgroundImage = grad; ov.style.backgroundColor = def.bg1; ov.style.setProperty("--sy-skin-accent", def.accent); } catch (e4) {} }
+      if (sh) { try { sh.style.backgroundImage = grad; sh.style.backgroundColor = def.bg1; sh.style.setProperty("--sy-skin-accent", def.accent); } catch (e5) {} }
+    }
+    try { refreshAiSkinCard(); } catch (e6) {}
+    return mood;
+  } catch (e) { return ""; }
+}
+function syAiSkinClearLyric() {
+  try {
+    var html = document.documentElement;
+    SYAI_SKIN_ORDER.forEach(function (m) { html.classList.remove("sy-ai-lyric-" + m); });
+    ["--sy-lyric-size", "--sy-lyric-lh", "--sy-lyric-ls", "--sy-lyric-hl", "--sy-lyric-glow", "--sy-lyric-anim", "--sy-lyric-accent"].forEach(function (v) { html.style.removeProperty(v); });
+  } catch (e) {}
+}
+// 只清背景渐变（关 AI 皮肤时）：清掉后回到封面取色底。
+function syAiSkinClearBg() {
+  try {
+    var ov = null, sh = null;
+    try { ov = syPolishCurrentOverlay(); } catch (e) {}
+    try { sh = syPolishCurrentSheet(); } catch (e2) {}
+    [ov, sh].forEach(function (r) { if (!r) return; try { r.style.backgroundImage = ""; r.style.removeProperty("--sy-skin-accent"); } catch (e3) {} });
+    // 2.9.13 关皮肤后取色要回来：只清 key 不够——没歌时 key 还是 ""，
+    // 巡逻看 key 和 url 都没变就直接 return，背景色卡在旧 AI 色上。
+    // url 一起清，巡逻才会走没封面分支铺回主题底色。
+    try { syPolish.key = ""; syPolish.url = ""; syPolishTick(); } catch (e4) {}
+  } catch (e) {}
+}
+function syAiSkinSet(on) {
+  try { localStorage.setItem(SYAI_SKIN_STORE, on ? "1" : "0"); } catch (e) {}
+  if (!on) { syAiSkinState.mood = ""; syAiSkinState.songKey = ""; syAiSkinClearBg(); }
+  else { try { syAiSkinTick(true); } catch (e2) {} }
+  try { refreshAiSkinCard(); } catch (e3) {}
+  return !!on;
+}
+function syAiLyricSet(on) {
+  try { localStorage.setItem(SYAI_LYRIC_STORE, on ? "1" : "0"); } catch (e) {}
+  if (!on) syAiSkinClearLyric();
+  else { try { syAiSkinTick(true); } catch (e2) {} }
+  try { refreshAiSkinCard(); } catch (e3) {}
+  return !!on;
+}
+// 每 2 秒巡逻：歌变了就本地判、立刻画上；歌词和 LLM 在后台慢慢精判。
+function syAiSkinTick(force) {
+  try {
+    if (!syAiSkinOn() && !syAiLyricOn()) return;
+    var now = null;
+    try { now = syAiNowSong(); } catch (e) {}
+    if (!now || !now.name) return;
+    var key = now.name + "|" + now.artists;
+    if (!force && key === syAiSkinState.songKey) {
+      // 同一首歌：补画一次（播放页刚打开时根节点才出现，第一次没画上）。
+      if (syAiSkinState.mood) syAiSkinApply(syAiSkinState.mood, key, syAiSkinState.source);
+      return;
+    }
+    var cached = syAiSkinCacheRead(key);
+    var lyricDom = syAiSkinDomLyric();
+    var mood = cached || syAiSkinClassify(now.name, now.artists, lyricDom);
+    syAiSkinApply(mood, key, cached ? "cache" : (lyricDom ? "local+domlyric" : "local+title"));
+    syAiSkinCacheWrite(key, mood);
+    var selfKey = key, selfName = now.name, selfArtists = now.artists;
+    // 后台：DOM 没歌词、又没缓存时，抓一次网易歌词重判（8 秒封顶，限流期不抓）。
+    if (!lyricDom && !cached) {
+      try {
+        var limited = false;
+        try { limited = (typeof syNetIsLimited === "function") && syNetIsLimited(); } catch (e2) {}
+        if (!limited) {
+          syAiResolveId(selfName, selfArtists).then(function (hit) {
+            if (!hit || !hit.id) return;
+            var ck = "";
+            try { ck = (typeof session !== "undefined" && session) ? session.cookie : ""; } catch (e3) {}
+            return Promise.race([aiFetchLyric(hit.id, ck), sleep(8000).then(function () { return null; })]);
+          }).then(function (lines) {
+            if (!lines || !lines.length) return;
+            // 2.9.13 在途精判不怕开关拨动：按当前正在放的歌验，不按存下来的
+            // key（关 AI 皮肤会清 songKey，但歌没变就不该丢掉这次精判）；
+            // 两开关都关着时不画。
+            var curK = "";
+            try { var curS = syAiNowSong(); curK = curS ? (curS.name + "|" + curS.artists) : ""; } catch (e6) {}
+            if (curK !== selfKey) return;
+            if (!syAiSkinOn() && !syAiLyricOn()) return;
+            var txt = lines.slice(0, 24).map(function (l) { return l.text; }).join("\n");
+            var m2 = syAiSkinClassify(selfName, selfArtists, txt);
+            if (m2 !== syAiSkinState.mood) { syAiSkinApply(m2, selfKey, "local+lyric"); syAiSkinCacheWrite(selfKey, m2); }
+          }).catch(function () {});
+        }
+      } catch (e4) {}
+    }
+    // 后台：配了密钥就让 LLM 读歌词精判一次，每首歌只试一次；合法才覆盖。
+    try {
+      if (loadAiKey() && syAiSkinState.llmTriedFor !== key) {
+        syAiSkinState.llmTriedFor = key;
+        var prompt = "你是拾音的 AI 皮肤助手。只输出一个 JSON，不要解释：{\"mood\":\"gentle\"}。mood 只能是 gentle、fiery、sad、sweet、night、bright、epic、folk 中的一个，分别对应抒情温柔、燃/热血、悲伤沉静、甜蜜轻快、夜晚深邃、轻快明亮、史诗大气、民谣清新。根据下面这首歌的歌词判断情绪风格。歌名：" + selfName + "，歌手：" + (selfArtists || "未知") + "。歌词（前 24 行）：\n" + (lyricDom || "(没拿到歌词，只按歌名判断)");
+        Promise.race([callLLM(prompt, { maxTokens: 80, timeoutMs: 8000, temperature: 0.2 }), sleep(9000).then(function () { throw new Error("timeout"); })]).then(function (txt) {
+          var m3 = syAiSkinParseLLM(txt);
+          if (!m3) return;
+          var curK2 = "";
+          try { var curS2 = syAiNowSong(); curK2 = curS2 ? (curS2.name + "|" + curS2.artists) : ""; } catch (e7) {}
+          if (curK2 !== selfKey) return;
+          if (!syAiSkinOn() && !syAiLyricOn()) return;
+          if (m3 !== syAiSkinState.mood) { syAiSkinApply(m3, selfKey, "llm"); syAiSkinCacheWrite(selfKey, m3); }
+        }).catch(function () {});
+      }
+    } catch (e5) {}
+  } catch (e) {}
+}
+function syAiSkinMoodText() {
+  try {
+    if (!syAiSkinState.mood) return "还没开始放歌";
+    var d = SYAI_SKIN_MOODS[syAiSkinState.mood];
+    return "现在这首歌：" + (d ? d.label : syAiSkinState.mood) + "（" + (syAiSkinState.source || "") + "）";
+  } catch (e) { return ""; }
+}
+function refreshAiSkinCard() {
+  try {
+    var card = document.getElementById("shiyin-ai-skin-card");
+    if (!card) return;
+    var b1 = card.querySelector("#sy-ai-skin-switch");
+    var b2 = card.querySelector("#sy-ai-lyric-switch");
+    var on1 = syAiSkinOn(), on2 = syAiLyricOn();
+    [[b1, on1], [b2, on2]].forEach(function (pair) {
+      var b = pair[0], on = pair[1];
+      if (!b) return;
+      b.setAttribute("aria-checked", on ? "true" : "false");
+      b.style.background = on ? "#16a34a" : "#d4d4d4";
+      var knob = b.querySelector("span");
+      if (knob) { knob.style.right = on ? "3px" : ""; knob.style.left = on ? "" : "3px"; }
+    });
+    var moodEl = card.querySelector("#sy-ai-skin-mood");
+    if (moodEl) moodEl.textContent = (on1 || on2) ? syAiSkinMoodText() : "都关着：用固定皮肤和默认歌词样式。";
+  } catch (e) {}
+}
+function buildAiSkinCard() {
+  var wrap = document.createElement("div");
+  wrap.className = "mb-5";
+  wrap.id = "shiyin-ai-skin-card";
+  var on1 = syAiSkinOn(), on2 = syAiLyricOn();
+  wrap.innerHTML =
+    '<div class="mb-2 flex items-center justify-between px-1">' +
+    '<p class="text-[13px] font-medium text-neutral-500">AI 皮肤与 AI 歌词</p></div>' +
+    '<div class="divide-y divide-neutral-100 overflow-hidden rounded-2xl bg-white shadow-sm">' +
+    '<div class="px-4 py-3">' +
+    '<div style="display:flex;align-items:center;justify-content:space-between">' +
+    '<span style="font-size:14px;font-weight:700;color:#111">AI 皮肤</span>' +
+    '<button id="sy-ai-skin-switch" type="button" role="switch" aria-checked="' + (on1 ? 'true' : 'false') + '" style="width:48px;height:28px;border-radius:999px;background:' + (on1 ? '#16a34a' : '#d4d4d4') + ';position:relative;border:0;flex:none">' +
+    '<span style="position:absolute;top:3px;' + (on1 ? 'right:3px' : 'left:3px') + ';width:22px;height:22px;border-radius:50%;background:#fff;display:block"></span></button></div>' +
+    '<p style="margin-top:8px;font-size:13px;color:#737373">AI 读这首歌的歌词、情绪和风格，自动配一套皮肤：配色、背景、光效跟着歌走，换歌自动换。手动换了固定皮肤后，AI 皮肤会按歌再换回来；想固定用一个皮肤就关掉 AI 皮肤。</p>' +
+    '<div style="display:flex;align-items:center;justify-content:space-between;margin-top:12px">' +
+    '<span style="font-size:14px;font-weight:700;color:#111">AI 歌词</span>' +
+    '<button id="sy-ai-lyric-switch" type="button" role="switch" aria-checked="' + (on2 ? 'true' : 'false') + '" style="width:48px;height:28px;border-radius:999px;background:' + (on2 ? '#16a34a' : '#d4d4d4') + ';position:relative;border:0;flex:none">' +
+    '<span style="position:absolute;top:3px;' + (on2 ? 'right:3px' : 'left:3px') + ';width:22px;height:22px;border-radius:50%;background:#fff;display:block"></span></button></div>' +
+    '<p style="margin-top:8px;font-size:13px;color:#737373">歌词的字体、字号、排版、动效和逐字高亮色也由 AI 按这首歌定：抒情温柔慢、燃的有力快、悲伤沉静、甜的轻快。歌词本身不变，逐字对齐和翻译也不变。</p>' +
+    '<p id="sy-ai-skin-mood" style="margin-top:8px;font-size:13px;color:#737373">' + syAiSkinMoodText() + '</p>' +
+    '</div></div>';
+  wrap.querySelector("#sy-ai-skin-switch").addEventListener("click", function () {
+    var now = syAiSkinSet(!syAiSkinOn());
+    if (window.__shiyinToast) window.__shiyinToast(now ? "AI 皮肤开了，换歌自动换皮肤" : "AI 皮肤关了，回到固定皮肤");
+  });
+  wrap.querySelector("#sy-ai-lyric-switch").addEventListener("click", function () {
+    var now = syAiLyricSet(!syAiLyricOn());
+    if (window.__shiyinToast) window.__shiyinToast(now ? "AI 歌词开了，歌词按这首歌的样子排" : "AI 歌词关了，回到默认歌词样式");
+  });
+  return wrap;
+}
+// 播放页“更多操作”菜单里的两行快速开关：菜单每次打开时补一次（菜单是临时弹层）。
+function syAiSkinSheetRows() {
+  try {
+    var sheet = document.querySelector('div[aria-label="更多操作"]');
+    if (!sheet) return false;
+    if (sheet.querySelector("#sy-ai-skin-sheet-rows")) return true;
+    var box = document.createElement("div");
+    box.id = "sy-ai-skin-sheet-rows";
+    box.style.cssText = "border-top:1px solid rgba(128,128,128,.25);margin-top:6px;padding-top:2px;";
+    var mk = function (label, on, fn) {
+      var row = document.createElement("button");
+      row.type = "button";
+      row.style.cssText = "display:flex;align-items:center;justify-content:space-between;width:100%;padding:10px 12px;background:transparent;border:0;font-size:14px;white-space:nowrap;";
+      row.innerHTML = "<span>" + label + "</span><span class=\"sy-ai-sheet-state\">" + (on ? "开" : "关") + "</span>";
+      row.addEventListener("click", function () { var now = fn(); try { row.querySelector(".sy-ai-sheet-state").textContent = now ? "开" : "关"; } catch (e) {} });
+      return row;
+    };
+    box.appendChild(mk("AI 皮肤", syAiSkinOn(), function () { return syAiSkinSet(!syAiSkinOn()); }));
+    box.appendChild(mk("AI 歌词", syAiLyricOn(), function () { return syAiLyricSet(!syAiLyricOn()); }));
+    sheet.appendChild(box);
+    return true;
+  } catch (e) { return false; }
+}
+function injectAiSkinStyle() {
+  if (document.getElementById("shiyin-ai-skin-style")) return;
+  var st = document.createElement("style");
+  st.id = "shiyin-ai-skin-style";
+  st.textContent =
+    // AI 歌词：字号/行距/字距/高亮色都走 html 上的 CSS 变量，换歌只换变量值，
+    // 歌词文字本身不动；逐字高亮（karaoke-unit）只继承行颜色，不动时序。
+    "html[class*=\"sy-ai-lyric-\"] .lyrics-in .np-lyric-main{font-size:var(--sy-lyric-size,17px) !important;line-height:var(--sy-lyric-lh,1.32) !important;letter-spacing:var(--sy-lyric-ls,.015em) !important}" +
+    "html[class*=\"sy-ai-lyric-\"] .lyrics-in .lyric-line[data-active] .np-lyric-main{color:var(--sy-lyric-hl,#f6efe4) !important;text-shadow:0 0 22px var(--sy-lyric-glow,rgba(255,220,170,.22)) !important;animation:var(--sy-lyric-anim,none) !important}" +
+    // 各情绪的当前行动效（只动当前行，逐字 span 不动，不碰对齐/held-note）。
+    "@keyframes sy-ai-lyr-gentle{from{opacity:0;transform:translateY(4px)}to{opacity:1;transform:translateY(0)}}" +
+    "@keyframes sy-ai-lyr-fiery{from{opacity:.4;transform:scale(.96)}to{opacity:1;transform:scale(1)}}" +
+    "@keyframes sy-ai-lyr-sad{from{opacity:0}to{opacity:1}}" +
+    "@keyframes sy-ai-lyr-sweet{0%{opacity:0;transform:translateY(6px) scale(.97)}60%{opacity:1;transform:translateY(-1px) scale(1.01)}100%{opacity:1;transform:translateY(0) scale(1)}}" +
+    "@keyframes sy-ai-lyr-night{from{opacity:.2}to{opacity:1}}" +
+    "@keyframes sy-ai-lyr-bright{from{opacity:0;transform:translateY(2px)}to{opacity:1;transform:translateY(0)}}" +
+    "@keyframes sy-ai-lyr-epic{from{opacity:0;transform:translateY(8px)}to{opacity:1;transform:translateY(0)}}" +
+    "@keyframes sy-ai-lyr-folk{from{opacity:0;transform:translateY(5px)}to{opacity:1;transform:translateY(0)}}" +
+    // AI 皮肤：播放页 / 全屏歌词的背景色顺滑过渡（行内 backgroundImage 换值时
+    // 浏览器不做插值，靠 background-color .8s 过渡托底，不闪）。
+    ".lyrics-in,.np-stage{transition:background-color .8s ease}";
+  document.head.appendChild(st);
+}
+
+try { injectAiSkinStyle(); } catch (e) {}
+try { setInterval(syAiSkinTick, 2000); } catch (e) {}
+try { syAiSkinTick(true); } catch (e) {}
+
 // 2.9.9f AI 自学（用户 2026-12-18 01:27 要求）：每个 AI 能力自己记效果、
 // 自己调参数、下次做得更好；“AI 自检”入口能看到每项的强弱分和最近改进。
 // 隐私：只学用户自己的使用习惯和反馈，存在这台手机本地 localStorage
