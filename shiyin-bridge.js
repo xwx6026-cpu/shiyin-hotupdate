@@ -98,7 +98,7 @@
     });
   }
 
-  var BRIDGE_VERSION = "2.9.18";
+  var BRIDGE_VERSION = "2.9.19";
   // 2.9.3 的教训：APK 里打了旧网关（缺 /tts、/llm、/weapi），桥接层以为网关是好的，
   // 结果 AI 不会说话、相似歌手也坏了，探针还查不出来（探针测的是 Linux 网关）。
   // 从 2.9.4 起，桥接层读网关的 /ping 版本，低于这个数就明说版本太旧。
@@ -10272,7 +10272,7 @@ function hideLyricBgUI() {
      仅本机可见，面板里写明。
    - AI 翻唱：没有神经网络变声模型，是 DSP 音高/共振峰变换 + 音色
      预设，面板里写明“AI 变声（DSP 音色变换），不是真人翻唱”。 */
-var SYAI299_VERSION = "2.9.18";
+var SYAI299_VERSION = "2.9.19";
 var SYAI299_STORE = "shiyin-ai299-v1";
 
 /* ---- 共享：cookie / 搜索 / 歌单 ---- */
@@ -12040,7 +12040,7 @@ try {
    - LLM 一律走用户自己的大模型密钥（callLLM）；没填密钥时需要出主
      意的功能都有本地规则兜底，照样出真结果，只是不如 LLM 会说话；
      绝不用本地规则冒充 AI。 */
-var SYAI299B_VERSION = "2.9.18";
+var SYAI299B_VERSION = "2.9.19";
 var SYAI299B_STORE = "shiyin-ai299b-v1";
 var SYAI299B_EQ_FREQS = [31, 62, 125, 250, 500, 1000, 2000, 4000, 8000, 16000];
 
@@ -13280,7 +13280,7 @@ homeStripPresent: function () { return!!document.getElementById("sy-ai299b-home"
      记）；记录没攒够就如实说，不编历史。
    - LLM 一律走用户自己的大模型密钥；没密钥时有本地规则兜底，绝不用
      本地规则冒充 AI。 */
-var SYAI299C_VERSION = "2.9.18";
+var SYAI299C_VERSION = "2.9.19";
 var SYAI299C_STORE = "shiyin-ai299c-v1";
 function syAi299cStore() {
   try { var v = JSON.parse(localStorage.getItem(SYAI299C_STORE) || "null"); if (v && typeof v === "object") return v; } catch (e) {}
@@ -18274,5 +18274,245 @@ try {
     }
   };
 } catch (e) {}
+
+
+/* ================= 2.9.19：底栏重叠修复 + 播放页背景亮度 =================
+   用户 2026-12-19 电脑照片：播放页底栏“极高 320K · 已降智能音效·深夜钢琴”
+   叠在一起，已降压在智能音效上面。根因见构建脚本头注释：底栏右侧固定
+   288/320px 的盒子装不下两块长标签 + 队列 + 静音 + 音量条（约 500px），
+   音质按钮被挤出盒子压到音效按钮头上。修法只动布局：盒子改成按内容宽、
+   上限 46vw；两块按钮可缩、超长才省略号（真机上两块字都不到 230px，
+   全看得见）；音量条锁死 80px 不被挤。只修布局和入口，不动播放、歌词、
+   音效这些核心功能。另加播放页背景亮度调节（30-130%，只调流体背景层，
+   歌词和控件绝不跟着暗）。 */
+var SY2919_BG_KEY = "shiyin:npBgBrightness";
+var SY2919_FOOTER_MAXW = 230;
+var sy2919FooterLast = null;
+
+function sy2919BgGet() {
+  try {
+    var raw = localStorage.getItem(SY2919_BG_KEY);
+    if (raw === null || raw === "") return 100; /* 没存过就是 100%，不能把 null 当 0 再钳到 30% */
+    var v = Number(raw);
+    if (!isFinite(v)) return 100;
+    if (v < 30) return 30;
+    if (v > 130) return 130;
+    return Math.round(v);
+  } catch (e) { return 100; }
+}
+function sy2919BgSet(v) {
+  try {
+    v = Math.max(30, Math.min(130, Math.round(Number(v) || 100)));
+    localStorage.setItem(SY2919_BG_KEY, String(v));
+  } catch (e) {}
+  try { sy2919BgApply(); } catch (e2) {}
+  try { sy2919BgRefreshUI(); } catch (e3) {}
+  return sy2919BgGet();
+}
+/* 只调流体背景层 [data-fluid-root]：它是 aria-hidden 的纯背景层，歌词、
+   控件都是它的兄弟元素，不会被 filter 连带。只认播放页 sheet（里面有
+   .np-player-group）和全屏歌词（.lyrics-in）里的，首页的不动。 */
+function sy2919BgRoots() {
+  var out = [];
+  try {
+    var roots = document.querySelectorAll("[data-fluid-root]");
+    for (var i = 0; i < roots.length; i++) {
+      var r = roots[i];
+      var where = "";
+      try {
+        if (r.closest(".lyrics-in")) where = "lyrics";
+        else if (r.parentElement && r.parentElement.querySelector(".np-player-group")) where = "playback";
+        else if (r.closest("div.fixed.inset-0") && r.closest("div.fixed.inset-0").querySelector(".np-player-group")) where = "playback";
+      } catch (e2) {}
+      if (where) out.push({ el: r, where: where });
+    }
+  } catch (e) {}
+  return out;
+}
+function sy2919BgApply() {
+  var v = sy2919BgGet();
+  var roots = sy2919BgRoots();
+  for (var i = 0; i < roots.length; i++) {
+    try { roots[i].el.style.filter = (v === 100) ? "" : ("brightness(" + (v / 100) + ")"); } catch (e) {}
+  }
+  return { value: v, roots: roots.length };
+}
+function sy2919BgRefreshUI() {
+  try {
+    var v = sy2919BgGet();
+    var lab = document.getElementById("sy2919-bg-label");
+    if (lab) lab.textContent = "播放页背景亮度 " + v + "%";
+    var sl = document.getElementById("sy2919-bg-slider");
+    if (sl && Number(sl.value) !== v) sl.value = String(v);
+    var ml = document.getElementById("sy2919-more-bg-label");
+    if (ml) ml.textContent = "背景亮度 " + v + "%";
+  } catch (e) {}
+}
+
+/* ---------- 底栏重叠修复 ---------- */
+function sy2919FooterCss() {
+  try {
+    if (document.getElementById("sy2919-footer-fix")) return true;
+    var st = document.createElement("style");
+    st.id = "sy2919-footer-fix";
+    st.textContent =
+      "footer div.relative.z-30.flex.w-72{width:auto!important;max-width:46vw!important;flex:none!important}" +
+      "footer button[aria-label^=\"选择音质\"],footer button[aria-label=\"选择音效\"]{min-width:0!important;max-width:230px!important;overflow:hidden!important;text-overflow:ellipsis!important;white-space:nowrap!important;flex-shrink:1!important}" +
+      "footer input[aria-label=\"音量\"]{flex:none!important;width:80px!important;min-width:80px!important}" +
+      "footer button[aria-label=\"静音\"],footer button[aria-label=\"取消静音\"],footer button[aria-label=\"播放队列\"]{flex:none!important}";
+    document.head.appendChild(st);
+    return true;
+  } catch (e) { return false; }
+}
+function sy2919FooterMeasure() {
+  try {
+    var q = document.querySelector('button[aria-label^="选择音质"]');
+    var e = document.querySelector('button[aria-label="选择音效"]');
+    var vol = document.querySelector('footer input[aria-label="音量"]');
+    if (!q || !e) return { ok: false, why: "no footer buttons", q: !!q, e: !!e };
+    var qb = q.getBoundingClientRect(), eb = e.getBoundingClientRect();
+    var ox = Math.max(0, Math.min(qb.right, eb.right) - Math.max(qb.left, eb.left));
+    var oy = Math.max(0, Math.min(qb.bottom, eb.bottom) - Math.max(qb.top, eb.top));
+    var cluster = q.closest("div.relative.z-30");
+    var cb = cluster ? cluster.getBoundingClientRect() : null;
+    var footer = q.closest("footer");
+    var fb = footer ? footer.getBoundingClientRect() : null;
+    return {
+      ok: true,
+      q: { text: (q.textContent || "").trim(), x: Math.round(qb.x), w: Math.round(qb.width), right: Math.round(qb.right), truncated: q.scrollWidth > q.clientWidth + 1 },
+      e: { text: (e.textContent || "").trim(), x: Math.round(eb.x), w: Math.round(eb.width), right: Math.round(eb.right), truncated: e.scrollWidth > e.clientWidth + 1 },
+      interArea: Math.round(ox * oy),
+      volW: vol ? Math.round(vol.getBoundingClientRect().width) : -1,
+      cluster: cb ? { x: Math.round(cb.x), w: Math.round(cb.width), right: Math.round(cb.right) } : null,
+      footer: fb ? { x: Math.round(fb.x), w: Math.round(fb.width), right: Math.round(fb.right) } : null,
+      clusterCount: document.querySelectorAll("footer div.relative.z-30.flex.w-72").length
+    };
+  } catch (e) { return { ok: false, why: String((e && e.message) || e) }; }
+}
+function sy2919FooterTick() {
+  try { sy2919FooterCss(); } catch (e) {}
+  try {
+    var m = sy2919FooterMeasure();
+    sy2919FooterLast = m;
+    if (!m.ok || !m.interArea) return;
+    /* 万一哪天标签长到 230px 也装不下，两块一起往下缩，直到不叠为止。 */
+    var cur = SY2919_FOOTER_MAXW;
+    var steps = [200, 170, 140, 120];
+    for (var i = 0; i < steps.length; i++) {
+      if (!m.interArea) break;
+      cur = steps[i];
+      try {
+        var q = document.querySelector('button[aria-label^="选择音质"]');
+        var e = document.querySelector('button[aria-label="选择音效"]');
+        if (q) q.style.maxWidth = cur + "px";
+        if (e) e.style.maxWidth = cur + "px";
+      } catch (e2) {}
+      m = sy2919FooterMeasure();
+      sy2919FooterLast = m;
+    }
+    SY2919_FOOTER_MAXW = cur;
+  } catch (e) {}
+}
+
+/* ---------- 亮度 UI：设置卡行 + 更多操作里的 -/+ 行 ---------- */
+function sy2919CardRowTick() {
+  try {
+    var card = document.getElementById("shiyin-2918-display-card");
+    if (!card) return;
+    var body = card.querySelector(".sy2918-body");
+    if (!body || document.getElementById("sy2919-bg-row")) return;
+    var row = document.createElement("div");
+    row.id = "sy2919-bg-row";
+    row.style.cssText = "margin:8px 0 6px;display:flex;align-items:center;gap:8px;flex-wrap:wrap;";
+    var lab = document.createElement("span");
+    lab.id = "sy2919-bg-label";
+    lab.style.cssText = "font-size:13px;font-weight:600;";
+    lab.textContent = "播放页背景亮度 " + sy2919BgGet() + "%";
+    var sl = document.createElement("input");
+    sl.id = "sy2919-bg-slider";
+    sl.type = "range"; sl.min = "30"; sl.max = "130"; sl.step = "5";
+    sl.value = String(sy2919BgGet());
+    sl.style.cssText = "width:130px;vertical-align:middle;";
+    sl.addEventListener("input", function () { sy2919BgSet(Number(sl.value) || 100); });
+    sl.addEventListener("change", function () { sy2919BgSet(Number(sl.value) || 100); });
+    var rst = document.createElement("button");
+    rst.type = "button";
+    rst.textContent = "恢复 100%";
+    rst.style.cssText = "background:rgba(255,255,255,0.08);border:1px solid rgba(255,255,255,0.12);color:inherit;border-radius:8px;padding:6px 10px;font-size:12px;cursor:pointer;";
+    rst.addEventListener("click", function () { sy2919BgSet(100); });
+    var hint = document.createElement("span");
+    hint.style.cssText = "font-size:12px;opacity:0.65;";
+    hint.textContent = "只调播放页与全屏歌词的背景亮度，歌词和控件不动；太亮调低，太暗调高。";
+    row.appendChild(lab); row.appendChild(sl); row.appendChild(rst); row.appendChild(hint);
+    var note = body.querySelector("p");
+    if (note) body.insertBefore(row, note);
+    else body.appendChild(row);
+  } catch (e) {}
+}
+function sy2919MoreMenuTick() {
+  try {
+    var sheet = document.querySelector("div[aria-label='更多操作']");
+    if (!sheet || sheet.querySelector("#sy2919-more-bg")) return;
+    var div = document.createElement("div");
+    div.id = "sy2919-more-bg";
+    div.style.cssText = "border-top:1px solid rgba(128,128,128,0.25);margin-top:6px;padding:10px 16px;display:flex;align-items:center;gap:10px;";
+    var lab = document.createElement("span");
+    lab.id = "sy2919-more-bg-label";
+    lab.style.cssText = "flex:1;font-size:15px;";
+    lab.textContent = "背景亮度 " + sy2919BgGet() + "%";
+    var mk = function (t, d) {
+      var b = document.createElement("button");
+      b.type = "button"; b.textContent = t;
+      b.style.cssText = "width:34px;height:34px;border-radius:10px;background:rgba(128,128,128,0.18);border:none;font-size:17px;color:inherit;cursor:pointer;";
+      b.addEventListener("click", function (ev) { ev.stopPropagation(); sy2919BgSet(sy2919BgGet() + d); });
+      return b;
+    };
+    div.appendChild(lab);
+    div.appendChild(mk("−", -10));
+    div.appendChild(mk("＋", 10));
+    sheet.appendChild(div);
+  } catch (e) {}
+}
+function sy2919Tick() {
+  try { sy2919FooterTick(); } catch (e) {}
+  try { sy2919BgApply(); } catch (e2) {}
+  try { sy2919CardRowTick(); } catch (e3) {}
+  try { sy2919MoreMenuTick(); } catch (e4) {}
+}
+try { sy2919FooterCss(); } catch (e) {}
+try { sy2919Tick(); } catch (e2) {}
+try { setInterval(sy2919Tick, 2000); } catch (e3) {}
+
+/* ---------- 探针 / 自测入口 ---------- */
+try {
+  window.__shiyinBridge._test.sy2919 = {
+    version: function () { return BRIDGE_VERSION; },
+    footerCheck: sy2919FooterMeasure,
+    footerLast: function () { return sy2919FooterLast; },
+    footerForceLabels: function (q, e) {
+      try {
+        var qb = document.querySelector('button[aria-label^="选择音质"]');
+        var eb = document.querySelector('button[aria-label="选择音效"]');
+        if (qb) qb.textContent = String(q == null ? "极高 320K · 已降级" : q);
+        if (eb) eb.textContent = String(e == null ? "音效·智能音效·深夜钢琴" : e);
+        return { ok: !!(qb && eb) };
+      } catch (err) { return { ok: false, why: String((err && err.message) || err) }; }
+    },
+    bgGet: sy2919BgGet,
+    bgSet: sy2919BgSet,
+    bgApply: sy2919BgApply,
+    bgRoots: function () {
+      try {
+        return sy2919BgRoots().map(function (r) {
+          var cs = getComputedStyle(r.el);
+          return { where: r.where, filter: r.el.style.filter || "", computedFilter: String(cs.filter || "") };
+        });
+      } catch (e) { return []; }
+    },
+    bgCardRow: function () { return !!document.getElementById("sy2919-bg-row"); },
+    bgMoreRow: function () { return !!document.getElementById("sy2919-more-bg"); }
+  };
+} catch (e) {}
+
 
 })();
