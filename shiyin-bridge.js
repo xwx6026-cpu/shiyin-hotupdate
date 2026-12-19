@@ -98,7 +98,7 @@
     });
   }
 
-  var BRIDGE_VERSION = "2.9.20";
+  var BRIDGE_VERSION = "2.9.21";
   // 2.9.3 的教训：APK 里打了旧网关（缺 /tts、/llm、/weapi），桥接层以为网关是好的，
   // 结果 AI 不会说话、相似歌手也坏了，探针还查不出来（探针测的是 Linux 网关）。
   // 从 2.9.4 起，桥接层读网关的 /ping 版本，低于这个数就明说版本太旧。
@@ -6295,6 +6295,67 @@ status: 422, headers: { "Content-Type": "application/json"},
   var wordCalLineEst = {};
   var wordCalRafId = 0;
   var wordCalRafTicks = 0;
+  // ---- 2.9.21 fix18/19：逐字早晚 ---- 见文件头注释。
+  // 延迟补偿（毫秒，0..150）：客户端时钟 Tt = currentTime - min(220, 输出延迟)，
+  // 平台报不出延迟（Android WebView 常报 0）或蓝牙延迟超过 220 上限时，
+  // 客户端的补偿不够，字会比听到的声音早亮。桥接层把没补上的那部分加到
+  // 字时间上（往后推），cs/ce 存未移位值，start/end = cs/ce + 活移位 + 延迟移位。
+  var wordCalLatencyShift = 0;
+  var wordCalLatencyInfo = { shift: 0, source: "none", measuredMs: null, clientCapMs: 0 };
+  var wordCalLatencyCtx = null;
+  // 探针注入时钟（毫秒，null = 用真 audio.currentTime）。只给探针用。
+  var wordCalTestClockMs = null;
+  // seek/卡顿守门：上次 live-check 的时钟 + 墙钟。
+  var wordCalLastT = -1, wordCalLastWall = 0, wordCalStallSince = 0;
+  function wordCalMeasureLatency() {
+    try {
+      var ctxMs = null;
+      try {
+        var _a = document.querySelector("audio");
+        if (_a && typeof _a.outputLatency === "number" && isFinite(_a.outputLatency)) ctxMs = _a.outputLatency * 1000;
+      } catch (e1) {}
+      if (ctxMs === null) {
+        try {
+          if (!wordCalLatencyCtx) wordCalLatencyCtx = new (window.AudioContext || window.webkitAudioContext)();
+          var _c = wordCalLatencyCtx;
+          if (typeof _c.outputLatency === "number" && isFinite(_c.outputLatency)) ctxMs = _c.outputLatency * 1000;
+          else if (typeof _c.baseLatency === "number" && isFinite(_c.baseLatency)) ctxMs = _c.baseLatency * 1000;
+        } catch (e2) {}
+      }
+      var shift = 0, source = "none";
+      if (ctxMs === null || !(ctxMs > 0)) { shift = 80; source = "fallback"; }
+      else if (ctxMs > 220) { shift = Math.min(150, Math.round(ctxMs - 220)); source = "measured"; }
+      wordCalLatencyShift = shift;
+      wordCalLatencyInfo = { shift: shift, source: source, measuredMs: (ctxMs === null ? null : Math.round(ctxMs)), clientCapMs: Math.round(ctxMs === null ? 0 : Math.min(220, Math.max(0, ctxMs))) };
+    } catch (e) {}
+    return wordCalLatencyInfo;
+  }
+  // 唯一写字时间的地方：cs/ce 存校准后的未移位值，start/end 叠加活移位
+  // 和延迟移位。这样重断言（cs/ce + 移位）永远和直接写一致，不会叠加。
+  function wordCalWriteSpan(sp, ns, ne) {
+    try {
+      sp.dataset.cs = String(ns); sp.dataset.ce = String(ne);
+      sp.dataset.start = String(ns + wordCalLiveShift + wordCalLatencyShift);
+      sp.dataset.end = String(ne + wordCalLiveShift + wordCalLatencyShift);
+    } catch (e) {}
+  }
+  // 只动一个字：把它开始时间拉到 targetStart（时长不变）。delta 超过
+  // 250ms 就不动——快照只许修“已经该唱却没亮”的字，绝不许提前拽未来的字。
+  function wordCalSnapWord(sp, targetStart) {
+    try {
+      if (!sp) return false;
+      var s0 = parseInt(sp.dataset.start || "0", 10), e0 = parseInt(sp.dataset.end || "0", 10);
+      if (isNaN(s0) || isNaN(e0) || e0 <= s0) return false;
+      var d = targetStart - s0;
+      if (d <= 0 || d > 250) return false;
+      var cs = sp.dataset.cs !== undefined ? parseInt(sp.dataset.cs, 10) : s0;
+      var ce = sp.dataset.ce !== undefined ? parseInt(sp.dataset.ce, 10) : e0;
+      if (isNaN(cs)) cs = s0; if (isNaN(ce)) ce = e0;
+      sp.dataset.cs = String(cs + d); sp.dataset.ce = String(ce + d);
+      sp.dataset.start = String(s0 + d); sp.dataset.end = String(e0 + d);
+      return true;
+    } catch (e) { return false; }
+  }
   function wordCalEnabled() {
     try { var v = localStorage.getItem(WORDCAL_ENABLED_STORE); return v === null ? true : v === "1"; } catch (e) { return true; }
   }
@@ -6412,9 +6473,7 @@ status: 422, headers: { "Content-Type": "application/json"},
           if (ne <= ns) ne = ns + 40;
           if (wordCalAiHeldForSpan(sp, lineStart, units, li) && oe - os >= 650 && ne - ns < 650) ne = ns + 650;
         }
-        sp.dataset.cs = String(ns); sp.dataset.ce = String(ne);
-        if (String(ns) !== sp.dataset.start) sp.dataset.start = String(ns);
-        if (String(ne) !== sp.dataset.end) sp.dataset.end = String(ne);
+        wordCalWriteSpan(sp, ns, ne);
       }
     } catch (e) {}
   }
@@ -6451,10 +6510,24 @@ status: 422, headers: { "Content-Type": "application/json"},
       for (var i = 0; i < spans.length; i++) {
         var sp2 = spans[i];
         if (sp2.dataset.cs !== undefined) {
-          var wantS = String(parseInt(sp2.dataset.cs, 10) + wordCalLiveShift);
-          var wantE = String(parseInt(sp2.dataset.ce, 10) + wordCalLiveShift);
+          var wantS = String(parseInt(sp2.dataset.cs, 10) + wordCalLiveShift + wordCalLatencyShift);
+          var wantE = String(parseInt(sp2.dataset.ce, 10) + wordCalLiveShift + wordCalLatencyShift);
           if (sp2.dataset.start !== wantS) sp2.dataset.start = wantS;
           if (sp2.dataset.end !== wantE) sp2.dataset.end = wantE;
+        } else {
+          // 2.9.21：没压过的字（真逐字行、或校准门槛外的行）以前重挂后
+          // 会丢掉全局移位——React 一重渲染就回到模型原时间。第一次
+          // 见到就把原时间记成 os，之后永远按 os + 活移位 + 延迟移位写，
+          // 幂等，不会叠加。
+          var oS = sp2.dataset.os !== undefined ? parseInt(sp2.dataset.os, 10) : parseInt(sp2.dataset.start || "0", 10);
+          var oE = sp2.dataset.oe !== undefined ? parseInt(sp2.dataset.oe, 10) : parseInt(sp2.dataset.end || "0", 10);
+          if (!isNaN(oS) && !isNaN(oE) && oE > oS) {
+            if (sp2.dataset.os === undefined) { sp2.dataset.os = String(oS); sp2.dataset.oe = String(oE); }
+            var wS2 = String(oS + wordCalLiveShift + wordCalLatencyShift);
+            var wE2 = String(oE + wordCalLiveShift + wordCalLatencyShift);
+            if (sp2.dataset.start !== wS2) sp2.dataset.start = wS2;
+            if (sp2.dataset.end !== wE2) sp2.dataset.end = wE2;
+          }
         }
       }
     } catch (e) {}
@@ -6488,22 +6561,9 @@ status: 422, headers: { "Content-Type": "application/json"},
           if (delta >= 0) return;
         }
       }
+      // 2.9.21 fix20：只改活移位一个变量（见文件头）。重断言每 100ms
+      // 按 cs/ce + 活移位 + 延迟移位写回所有字，单次纠正精确就是 delta。
       wordCalLiveShift += delta;
-      var lit = document.querySelector('[data-karaoke-unit][data-st="c"]');
-      var units = document.querySelectorAll("[data-karaoke-unit]");
-      for (var i = 0; i < units.length; i++) {
-        var sp = units[i];
-        if (sp === lit) continue;
-        if (sp.dataset.st !== "u") continue;
-        var s0 = parseInt(sp.dataset.start || "0", 10), e0 = parseInt(sp.dataset.end || "0", 10);
-        if (isNaN(s0) || isNaN(e0)) continue;
-        sp.dataset.start = String(s0 + delta);
-        sp.dataset.end = String(e0 + delta);
-        if (sp.dataset.cs !== undefined) {
-          sp.dataset.cs = String(parseInt(sp.dataset.cs, 10) + delta);
-          sp.dataset.ce = String(parseInt(sp.dataset.ce, 10) + delta);
-        }
-      }
     } catch (e) {}
   }
   // 实时校准（rAF 里每 100ms 跑一次）：上一版用“亮到的行 vs 时钟的
@@ -6548,9 +6608,37 @@ status: 422, headers: { "Content-Type": "application/json"},
       if (!wordCalEnabled()) return;
       if (wordCalHolding()) return;
       var audio = document.querySelector("audio");
-      if (!audio || audio.paused) return;
-      var T = audio.currentTime * 1000;
+      if (!audio) return;
+      if (audio.paused && wordCalTestClockMs === null) return;
+      var T = wordCalTestClockMs !== null ? wordCalTestClockMs : audio.currentTime * 1000;
       if (!T) return;
+      // 2.9.21 seek/卡顿/衔接守门：时钟跳变时的“掉队”全是假信号。
+      // seek（一次跳 >800ms）清 strikes、活移位向已存偏移衰减一半；
+      // 卡顿（时钟 500ms 不动且没暂停）整轮跳过；衔接影子在播（听到
+      // 的不是主 audio）也跳过——读的时钟不是听到的那路。
+      var _nowWall = Date.now();
+      if (wordCalLastT >= 0) {
+        var _dT = T - wordCalLastT, _dW = _nowWall - wordCalLastWall;
+        if (Math.abs(_dT) > 800 && _dW < 300) {
+          wordCalLagStrikes = 0; wordCalEarlyStrikes = 0;
+          wordCalLiveShift = Math.round(wordCalLiveShift / 2);
+          wordCalLastT = T; wordCalLastWall = _nowWall; wordCalStallSince = 0;
+          return;
+        }
+        if (Math.abs(_dT) < 50) {
+          if (!wordCalStallSince) wordCalStallSince = _nowWall;
+          else if (_nowWall - wordCalStallSince >= 500) {
+            wordCalLagStrikes = 0; wordCalEarlyStrikes = 0;
+            wordCalLastT = T; wordCalLastWall = _nowWall;
+            return;
+          }
+        } else wordCalStallSince = 0;
+      }
+      wordCalLastT = T; wordCalLastWall = _nowWall;
+      try {
+        var _gh = (typeof xfadeState !== "undefined" && xfadeState && xfadeState.ghost) ? xfadeState.ghost : null;
+        if (_gh && !_gh.paused && audio.paused) return;
+      } catch (e) {}
       var lines = document.querySelectorAll(".lyric-line");
       if (!lines.length) return;
       var clockLine = null, clockNextStart = 0;
@@ -6577,10 +6665,16 @@ status: 422, headers: { "Content-Type": "application/json"},
             var firstUnlit = null;
             for (var cj = 0; cj < cu.length; cj++) { if (cu[cj].dataset.st === "u") { firstUnlit = cu[cj]; break; } }
             if (firstUnlit) {
+              // 2.9.21：旧快照把时钟行第一个没唱的字（不管它离现在多远）
+              // 一次性拽到现在，最多 1500ms——真逐字行词间换气时下一个字
+              // 会被提前 1.5 秒点亮，就是“歌还没到他就动了”。现在只许动
+              // 这一个字，且只在它窗口已经包含现在（开始已过、结束未到）
+              // 却没亮时才把它开始拉到现在；开始还在未来的字一个都不动，
+              // 唱过的字也不动。
               var fs = parseInt(firstUnlit.dataset.start || "0", 10);
-              if (!isNaN(fs) && fs - T > 150) {
-                var snap = -Math.min(1500, fs - T - 50);
-                if (Math.abs(wordCalLiveShift + snap) <= 1500) wordCalNudge(snap);
+              var fe = parseInt(firstUnlit.dataset.end || "0", 10);
+              if (!isNaN(fs) && !isNaN(fe) && fs <= T && fe >= T) {
+                wordCalSnapWord(firstUnlit, T + 50);
                 wordCalLagStrikes = 0; wordCalEarlyStrikes = 0;
               }
             }
@@ -6614,21 +6708,24 @@ status: 422, headers: { "Content-Type": "application/json"},
       // live_cal 失败和“时快时慢”的根因。行尾 15% 是长音尾巴，照
       // 旧不推（推了下一行会闪过去=跳句）。
       var fClock = (T - lineStart) / (lineEnd - lineStart);
-      if (fClock < 0 || fClock > 1.2) { wordCalLagStrikes = 0; wordCalEarlyStrikes = 0; return; }
+      if (fClock < 0.05 || fClock > 1.2) { wordCalLagStrikes = 0; wordCalEarlyStrikes = 0; return; }
       if (fClock > 0.85) { wordCalLagStrikes = 0; wordCalEarlyStrikes = 0; return; }
       var fLit = (litIdx + 0.5) / units.length;
       var gap = fClock - fLit;
       if (gap > 0.3) {
+        // 2.9.21：5 次连续确认（约 500ms）才动手，每次最多 100ms，
+        // 整首累计不超 800ms。以前 3 次、200ms、1500ms，修一行掉队
+        // 会把下一行一起拽早——早晚来回晃的根因之一。
         wordCalEarlyStrikes = 0;
-        if (++wordCalLagStrikes >= 3 && Math.abs(wordCalLiveShift) < 1500) {
+        if (++wordCalLagStrikes >= 5 && Math.abs(wordCalLiveShift) < 800) {
           wordCalLagStrikes = 0;
-          wordCalNudge(-Math.min(200, Math.round(gap * (lineEnd - lineStart) * 0.5)));
+          wordCalNudge(-Math.min(100, Math.round(gap * (lineEnd - lineStart) * 0.5)));
         }
       } else if (gap < -0.3) {
         wordCalLagStrikes = 0;
-        if (++wordCalEarlyStrikes >= 3 && Math.abs(wordCalLiveShift) < 1500) {
+        if (++wordCalEarlyStrikes >= 5 && Math.abs(wordCalLiveShift) < 800) {
           wordCalEarlyStrikes = 0;
-          wordCalNudge(Math.min(200, Math.round(-gap * (lineEnd - lineStart) * 0.5)));
+          wordCalNudge(Math.min(100, Math.round(-gap * (lineEnd - lineStart) * 0.5)));
         }
       } else {
         wordCalLagStrikes = 0; wordCalEarlyStrikes = 0;
@@ -6715,7 +6812,7 @@ status: 422, headers: { "Content-Type": "application/json"},
       var rates = [];
       for (var k = 0; k < info.length; k++) {
         var inf = info[k];
-        if (inf.span < inf.gap * 0.85 && inf.weight > 0) { inf.rate = inf.span / inf.weight; rates.push(inf.rate); }
+        if (inf.span < inf.gap * 0.85 && inf.weight > 0) { var rr = inf.span / inf.weight; if (rr >= 120 && rr <= 700) { inf.rate = rr; rates.push(rr); } }
       }
       rates.sort(function (a, b) { return a - b; });
       var medianRate = rates.length ? rates[Math.floor(rates.length / 2)] : 380;
@@ -6794,23 +6891,30 @@ status: 422, headers: { "Content-Type": "application/json"},
         }
         if (moved > 0) info = buildInfo();
       }
+      if (!hasTrusted) {
+        // 2.9.21：全估的歌没有可信锚，行头本身没法重对；但行头重叠
+        // （下一行在上一行唱完之前就开始）在真唱里是不可能的——那
+        // 一定是行时间错了，把重叠的行推到上一行结束 + 300ms。
+        for (var oi = 1; oi < info.length; oi++) {
+          var prev = info[oi - 1], cur = info[oi];
+          if (cur.start < prev.end) {
+            var nsO = prev.end + 300;
+            wordCalRowMoves[cur.start] = { newStart: nsO, oldSpan: cur.span, newSpan: cur.span };
+            wordCalMoveLine(cur.units, cur.start, cur.span, nsO, cur.span);
+            moved++;
+          }
+        }
+        if (moved > 0) info = buildInfo();
+      }
       var fixed = 0;
       for (var m = 0; m < info.length; m++) {
         var inf2 = info[m];
-        if (inf2.span < inf2.gap * 0.92) continue;
-        var groups = inf2.line.querySelectorAll("span.inline-block.whitespace-nowrap");
-        var ratios = [];
-        for (var g = 0; g < groups.length; g++) {
-          var gu = groups[g].querySelectorAll("[data-karaoke-unit]");
-          if (!gu.length) continue;
-          var gs = parseInt(gu[0].dataset.os !== undefined ? gu[0].dataset.os : gu[0].dataset.start || "0", 10);
-          var ge = parseInt(gu[gu.length - 1].dataset.oe !== undefined ? gu[gu.length - 1].dataset.oe : gu[gu.length - 1].dataset.end || "0", 10);
-          var gw = wordCalLineWeight(gu);
-          if (!isNaN(gs) && !isNaN(ge) && ge > gs && gw > 0) ratios.push((ge - gs) / gw);
-        }
-        if (ratios.length < 2) continue;
-        var rMin = Math.min.apply(null, ratios), rMax = Math.max.apply(null, ratios);
-        if (rMin <= 0 || rMax / rMin >= 1.25) continue;
+        // 2.9.21：旧门槛（跨度 >= 间隔 92% 且 >=2 组、组速率均匀）把大
+        // 部分估行挡在外面——单组行、短行、组速率不匀的行永远不压，逐
+        // 字就“有时候”对、“有时候”错。现在跨度 >= 间隔 80% 就压，
+        // 组速率那道门不要了（组速率是估算模型自己摊出来的，用它来判
+        // 断估不估是自己证明自己）。
+        if (inf2.span < inf2.gap * 0.80) continue;
         // 时快时慢的根因：以前整首歌只用一个中位速度，快歌段（副歌、
         // 密集句）和慢歌段（主歌、稀疏句）被同一个速度压，快的地方压
         // 过头（亮早了）、慢的地方压不够（亮晚了），所以一会儿快一
@@ -6826,7 +6930,10 @@ status: 422, headers: { "Content-Type": "application/json"},
         var want = inf2.weight * useRate;
         // 压得太狠（50%）字会挤成 2 倍速唱，时钟一到整行闪完——跳句。
         // 底线收到 70%，字与字之间留够空隙，逐字才有时间一个一个亮。
-        var newSpan = Math.max(inf2.span * 0.7, Math.min(inf2.span * 0.95, want));
+        // 2.9.21：底线从 70% 收到 60%——真唱只占间隔 40% 的行，
+        // 70% 底线会让尾巴的字还是亮晚。60% 仍留够字与字之间的空隙，
+        // 不会闪完跳句。
+        var newSpan = Math.max(inf2.span * 0.6, Math.min(inf2.span * 0.95, want));
         if (inf2.span - newSpan < 120) continue;
         wordCalCompressLine(inf2.units, inf2.start, inf2.span, newSpan);
         wordCalLineFactors[inf2.start] = { f: newSpan / inf2.span, span: inf2.span, newSpan: newSpan };
@@ -6877,8 +6984,7 @@ status: 422, headers: { "Content-Type": "application/json"},
         // 多少就是多少。
         if (wordCalAiHeldForSpan(sp, oldStart, units, i) && ne - ns < 650) ne = ns + 650;
         sp.dataset.os = String(ns); sp.dataset.oe = String(ne);
-        sp.dataset.cs = String(ns); sp.dataset.ce = String(ne);
-        sp.dataset.start = String(ns); sp.dataset.end = String(ne);
+        wordCalWriteSpan(sp, ns, ne);
       }
     } catch (e) {}
   }
@@ -6898,6 +7004,7 @@ status: 422, headers: { "Content-Type": "application/json"},
   function wordCalTick() {
     try {
       if (!wordCalEnabled()) { wordCalStatus = "off"; return; }
+      try { wordCalMeasureLatency(); } catch (e) {}
       var key = wordCalKey();
       if (!key) { wordCalStatus = "idle"; return; }
       if (key !== wordCalSong) {
@@ -10729,6 +10836,12 @@ function hideLyricBgUI() {
       bridgeErrors: function () { return syBridgeErrors.slice(-5); },
       heldGlowCap: function () { return HELD_GLOW_MAX_SCALE; },
       wordCalRafTicks: function () { return wordCalRafTicks; },
+      wordCalLatency2921: function () { try { wordCalMeasureLatency(); } catch (e) {} return wordCalLatencyInfo; },
+      wordCalLive2921: function () { return { liveShift: wordCalLiveShift, latencyShift: wordCalLatencyShift, lagStrikes: wordCalLagStrikes, earlyStrikes: wordCalEarlyStrikes, lastT: wordCalLastT }; },
+      wordCalRows2921: function () { return wordCalLastRows; },
+      wordCalCalibrate2921: function () { var r = null; try { r = wordCalCalibrate(); } catch (e) { r = { err: String(e) }; } return { res: r, rows: wordCalLastRows }; },
+      wordCalTestClock2921: function (ms) { wordCalTestClockMs = (ms === null || ms === undefined) ? null : Number(ms); return wordCalTestClockMs; },
+      wordCalLiveCheck2921: function () { try { wordCalLiveCheck(); } catch (e) { return { err: String(e) }; } return { liveShift: wordCalLiveShift, latencyShift: wordCalLatencyShift, lagStrikes: wordCalLagStrikes, earlyStrikes: wordCalEarlyStrikes, lastT: wordCalLastT }; },
       proofreadRefill: syProofreadRefillLine,
       syAiSkin: {
         moods: function () { return Object.keys(SYAI_SKIN_MOODS); },
@@ -10933,7 +11046,7 @@ function hideLyricBgUI() {
      仅本机可见，面板里写明。
    - AI 翻唱：没有神经网络变声模型，是 DSP 音高/共振峰变换 + 音色
      预设，面板里写明“AI 变声（DSP 音色变换），不是真人翻唱”。 */
-var SYAI299_VERSION = "2.9.20";
+var SYAI299_VERSION = "2.9.21";
 var SYAI299_STORE = "shiyin-ai299-v1";
 
 /* ---- 共享：cookie / 搜索 / 歌单 ---- */
@@ -12701,7 +12814,7 @@ try {
    - LLM 一律走用户自己的大模型密钥（callLLM）；没填密钥时需要出主
      意的功能都有本地规则兜底，照样出真结果，只是不如 LLM 会说话；
      绝不用本地规则冒充 AI。 */
-var SYAI299B_VERSION = "2.9.20";
+var SYAI299B_VERSION = "2.9.21";
 var SYAI299B_STORE = "shiyin-ai299b-v1";
 var SYAI299B_EQ_FREQS = [31, 62, 125, 250, 500, 1000, 2000, 4000, 8000, 16000];
 
@@ -13941,7 +14054,7 @@ homeStripPresent: function () { return!!document.getElementById("sy-ai299b-home"
      记）；记录没攒够就如实说，不编历史。
    - LLM 一律走用户自己的大模型密钥；没密钥时有本地规则兜底，绝不用
      本地规则冒充 AI。 */
-var SYAI299C_VERSION = "2.9.20";
+var SYAI299C_VERSION = "2.9.21";
 var SYAI299C_STORE = "shiyin-ai299c-v1";
 function syAi299cStore() {
   try { var v = JSON.parse(localStorage.getItem(SYAI299C_STORE) || "null"); if (v && typeof v === "object") return v; } catch (e) {}
