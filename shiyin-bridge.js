@@ -98,7 +98,7 @@
     });
   }
 
-  var BRIDGE_VERSION = "2.9.21";
+  var BRIDGE_VERSION = "2.9.22";
   // 2.9.3 的教训：APK 里打了旧网关（缺 /tts、/llm、/weapi），桥接层以为网关是好的，
   // 结果 AI 不会说话、相似歌手也坏了，探针还查不出来（探针测的是 Linux 网关）。
   // 从 2.9.4 起，桥接层读网关的 /ping 版本，低于这个数就明说版本太旧。
@@ -379,6 +379,9 @@
   var syNetInFn = false;
   var syNetLastAt = 0;
   var syNetGapMs = 300;
+  // fix22（2.9.22 启动/切歌更快）：空闲时排队间隔 120ms，忙时 300ms。
+  // 闲 = 队列空 + 没有在途请求；排队越短，点歌、拉歌单的首包越快。
+  function syNetGapNow() { try { if ((!syNetQ || !syNetQ.length) && (!syNetInflight || !syNetInflight.size)) return 120; } catch (e) {} return 300; }
   var syNetLimitedUntil = 0;
   var syNetBackoffMs = 15000; // 2.9.6c：冷却缩短——15 秒起，90 秒封顶（原来 30 秒/5 分钟，用户嫌 473 秒太长）
   var syNetLastTripAt = 0;
@@ -411,6 +414,26 @@
   }
   // 2.9.6c：最后一次因限流失败的请求（重试要重跑它，不是只清个标志）。
   var syNetLastFailed = null;
+  // fix23（2.9.22 限流再优化）：失败重放队列——最多记 3 条，按优先级排。
+  // 原来只记最后一条：连续播几首、限流一次丢好几个请求时，“现在重试”
+  // 只能救回最后一条，前面丢的歌单/歌词还得用户自己再点一遍。
+  var syNetFailedQ = [];
+  function syNetFailedPush(it) {
+    try {
+      if (!it || !it.fn) return;
+      // fix23: prio 0 的后台请求（预热/预取/埋点类）失败了也不记——它们
+      // 丢了无所谓，记下来会顶掉真正要重试的取流/歌单请求。这个判断放
+      // 在唯一的入口 syNetFailedPush 里，任何调用方都一致（之前只在
+      // syNetRememberFailed 里拦，_test 钩子直接调 push 就绕过去了）。
+      if ((it.prio || 0) <= 0) return;
+      if (syNetFailedQ.some(function (x) { return x.key === it.key; })) return;
+      // fix23：把 id 也留下来（id || key），不然 failedQ 只能返回
+      // id: undefined，调用方永远找不到排队的请求。
+      syNetFailedQ.push({ key: it.key, id: it.id || it.key, fn: it.fn, prio: it.prio || 0, at: Date.now() });
+      syNetFailedQ.sort(function (a, b) { return (b.prio || 0) - (a.prio || 0) || (a.at - b.at); });
+      if (syNetFailedQ.length > 3) syNetFailedQ.length = 3;
+    } catch (e) {}
+  }
   var syNetRetryEl = null;
   var syNetRetryTimer = null;
   var syNetRecoveryTimer = null;
@@ -418,6 +441,10 @@
   function syNetRememberFailed(it) {
     try {
       if (!it || !it.fn) return;
+      // fix23：prio 0 的后台请求（预热/预取/埋点类）失败了也不记——
+      // 它们丢了无所谓，记下来会顶掉真正要重试的取流/歌单请求。
+      if ((it.prio || 0) <= 0) return;
+      syNetFailedPush(it);
       var cur = syNetLastFailed;
       if (!cur || (it.prio || 0) >= (cur.prio || 0)) syNetLastFailed = { key: it.key, fn: it.fn, prio: it.prio || 0, at: Date.now() };
     } catch (e) {}
@@ -499,11 +526,22 @@
     if (syNetRetryEl) syNetRetryEl._syProbing = true;
     syNetShowRetryPill("正在重试…", true);
     var p;
-    if (lf && now - lf.at < 300000) p = syNetCall(lf.key, lf.fn, lf.prio);
-    else p = eapi("/api/song/detail", { ids: "[240479]" }, "", undefined, { prio: 1 });
+    // fix23：先重放失败队列（按优先级，一条一条来），队空了才探最后一条。
+    var fq = syNetFailedQ.slice();
+    var runQ = function (i) {
+      if (i >= fq.length) {
+        if (lf && now - lf.at < 300000) return syNetCall(lf.key, lf.fn, lf.prio);
+        return eapi("/api/song/detail", { ids: "[240479]" }, "", undefined, { prio: 1 });
+      }
+      var it = fq[i];
+      if (Date.now() - it.at >= 300000) return runQ(i + 1);
+      return syNetCall(it.key, it.fn, it.prio).then(function () { return runQ(i + 1); });
+    };
+    p = fq.length ? runQ(0) : (lf && now - lf.at < 300000 ? syNetCall(lf.key, lf.fn, lf.prio) : eapi("/api/song/detail", { ids: "[240479]" }, "", undefined, { prio: 1 }));
     return p.then(function (v) {
       try { if (syNetRetryEl) syNetRetryEl._syProbing = false; } catch (e) {}
       syNetLastFailed = null;
+      try { syNetFailedQ = []; } catch (e2) {}
       syNetBackoffMs = 15000;
       if (isStream && songId) {
         try {
@@ -561,7 +599,7 @@
       syNetPump();
       return;
     }
-    var wait = Math.max(0, syNetLastAt + syNetGapMs - now);
+    var wait = Math.max(0, syNetLastAt + syNetGapNow() - now);
     syNetBusy = true;
     var run = function () {
       syNetLastAt = Date.now();
@@ -765,7 +803,11 @@
   }
 
   function storeSession(cookie, hintProfile) {
-    return fetchProfile(cookie).then(function (res) {
+    // fix30（2.9.22 打开即听）：登录校验 8 秒没回就按未校验走（先存下来用，
+    // 不卡住打开和听歌）——校验挂了也不该让用户在登录上等死。
+    var profP = fetchProfile(cookie);
+    var profTimeout = new Promise(function (res) { setTimeout(function () { res({ profile: null, code: 0, cookie: cookie }); }, 8000); });
+    return Promise.race([profP, profTimeout]).then(function (res) {
       var profile = res.profile || hintProfile || { uid: 0, nickname: "网易云用户", avatar: "", isVip: false };
       session = { cookie: res.cookie || cookie, profile: profile, verifiedAt: Date.now() };
       saveSessionLocal();
@@ -993,7 +1035,7 @@ function https(url) {
         : "";
     var album = raw.al || raw.album || {};
     var priv = privilege || raw.privilege;
-    return {
+    var _s0 = {
       id: Number(raw.id || 0),
       name: String(raw.name || "未知歌曲"),
       artists: artists,
@@ -1007,6 +1049,7 @@ function https(url) {
         : (Array.isArray(raw.artists) && raw.artists[0] ? raw.artists[0].id : 0)),
       albumId: Number(album.id || 0),
     };
+    return sySongFixApplyToSong(_s0);
   }
 
   function toPlaylistCard(raw) {
@@ -1113,11 +1156,14 @@ function prewarmLevels(id, level, s) {
 try {
 if (Date.now() < streamRiskUntil) return; // 刚撞上风控，预热停一停，别往限流里再加请求。
 if (syNetIsLimited()) return; // 总闸限流中，预热也停。
+// fix22（2.9.22）：只在完全空闲时预热，且只预热一个相邻档（原来两档）。
+// 切歌瞬间队列正忙时预热会抢首包的路，歌反而慢一拍。
+try { if ((syNetQ && syNetQ.length) || (syNetInflight && syNetInflight.size)) return; } catch (e) {}
 var uid = s? s.profile.uid: 0;
 var idx = LEVELS_ALL.indexOf(level);
 var targets = [];
 if (idx > 0) targets.push(LEVELS_ALL[idx - 1]);
-if (idx >= 0 && idx < LEVELS_ALL.length - 1) targets.push(LEVELS_ALL[idx + 1]);
+else if (idx >= 0 && idx < LEVELS_ALL.length - 1) targets.push(LEVELS_ALL[idx + 1]);
 targets.forEach(function (lv) {
 var key = "songUrl:" + uid + ":" + id + ":" + lv;
 if (memCache.has(key)) return;
@@ -1126,6 +1172,476 @@ cached(key, 10 * 60 * 1000, function () { return resolveStream(id, lv, s);}).cat
 } catch (e) {}
 }
 
+// fix40（2.9.22 推荐更懂你）：每日推荐也要过一遍不喜欢——点过不喜欢的
+// 歌和歌手直接去掉，不再推。原来每日推荐是网易云原样返回的，不喜欢
+// 的照样推；为你推荐（打分器那路）本来就排除了不喜欢，这里只补每日。
+// 匹配按归一化歌名+首位歌手和 id 两套键（收藏记录的键两种写法都有）。
+function syRecFilter2922(songs) {
+  var list = (songs || []).slice();
+  var store = null;
+  try { store = JSON.parse(localStorage.getItem("shiyin-ai-rec-v1") || "null"); } catch (e) {}
+  if (!store) return list;
+  var dis = store.dislikes || {}, aDis = store.artistDislikes || {};
+  var norm = function (x) { return String(x || "").toLowerCase().replace(/[\s\-\_\(\)\[\]「」『』'"“”‘’·,.!！?？:：;；\/\\]+/g, ""); };
+  return list.filter(function (sg) {
+    var a0 = String(sg.artists || "").split("/")[0].trim();
+    var k1 = norm(sg.name) + "|" + norm(a0);
+    var k2 = String(sg.id || "");
+    if (dis[k1] || dis[k2] || dis[sg.name] || dis[sg.name + "|" + (sg.artists || "")]) return false;
+    if (aDis[a0] || aDis[norm(a0)]) return false;
+    return true;
+  });
+}
+// fix46（2.9.22 歌词错了自己改）：按歌 id + 行号存本机。改完马上对上——
+// 改的那行按原来的起止时间把字重新摊开（和估算行一个办法），逐字还能跟；
+// 下次打开同一首歌还走这个改法（在 lyric 动作里应用）。不要就删掉这条，
+// AI 纠错官也能恢复原词。
+function syLyricUserEdits2922() {
+  try { return JSON.parse(localStorage.getItem("shiyin-lyric-user-edits-v1") || "{}") || {}; } catch (e) { return {}; }
+}
+function syLyricEdit2922(songId, lineIdx, newText, newTrans) {
+  var id = Number(songId || 0);
+  var idx = Number(lineIdx || 0);
+  var text = String(newText == null ? "" : newText).trim();
+  if (!id || !text) return { ok: false, why: "歌和改后的词都要有" };
+  var all = syLyricUserEdits2922();
+  var per = all[id] || {};
+  per[idx] = { text: text, trans: (newTrans == null ? undefined : String(newTrans)), at: Date.now() };
+  all[id] = per;
+  try { localStorage.setItem("shiyin-lyric-user-edits-v1", JSON.stringify(all)); } catch (e) {}
+  try { invalidateCache("lyric:" + id); } catch (e2) {}
+  return { ok: true, songId: id, line: idx, text: text };
+}
+function syLyricEditDelete2922(songId, lineIdx) {
+  var all = syLyricUserEdits2922();
+  var per = all[Number(songId || 0)] || {};
+  delete per[Number(lineIdx || 0)];
+  all[Number(songId || 0)] = per;
+  try { localStorage.setItem("shiyin-lyric-user-edits-v1", JSON.stringify(all)); } catch (e) {}
+  try { invalidateCache("lyric:" + Number(songId || 0)); } catch (e2) {}
+  return { ok: true };
+}
+function syLyricApplyUserEdits2922(songId, lines) {
+  var all = syLyricUserEdits2922();
+  var per = all[Number(songId || 0)];
+  if (!per || !lines) return lines;
+  return lines.map(function (ln, i) {
+    var ed = per[i];
+    if (!ed) return ln;
+    var out = { t: ln.t, dur: ln.dur, text: ed.text, trans: (ed.trans !== undefined ? ed.trans : ln.trans), roma: ln.roma || "", words: ln.words };
+    try {
+      var chars = ed.text.split("");
+      var n = chars.length;
+      if (n > 0 && ln.dur > 0) {
+        var step = ln.dur / n;
+        out.words = chars.map(function (c, k) { return { t: ln.t + Math.round(k * step), dur: Math.round(step), text: c }; });
+      } else if (n > 0) {
+        out.words = chars.map(function (c) { return { t: ln.t, dur: 0, text: c }; });
+      }
+    } catch (e) {}
+    out.userEdited = true;
+    return out;
+  });
+}
+function syLyricEditOpen2922() {
+  var now = syAiNowSong();
+  if (!now || !now.name) { syAiToast("先放一首歌，再改它的歌词"); return; }
+  var body = syAiOpenPanel("改一句歌词", now.name + " — " + (now.artists || ""));
+  body.innerHTML = '<div style="font-size:13px;opacity:.8;line-height:1.7">改完马上对上：按原来的起止时间重新摊字；改完存在本机，下次打开这首歌还是改好的。AI 纠错官还能恢复原词。</div>' +
+    '<select id="sy-lyric-edit-line" style="width:100%;box-sizing:border-box;padding:9px 11px;border-radius:10px;border:1px solid rgba(255,255,255,.25);background:rgba(255,255,255,.08);color:inherit;margin-top:10px"><option value="">正在取歌词…</option></select>' +
+    '<input id="sy-lyric-edit-text" type="text" placeholder="改后的歌词（必填）" style="width:100%;box-sizing:border-box;padding:9px 11px;border-radius:10px;border:1px solid rgba(255,255,255,.25);background:rgba(255,255,255,.08);color:inherit;margin-top:10px" />' +
+    '<input id="sy-lyric-edit-trans" type="text" placeholder="改后的翻译（可空，留空不动原翻译）" style="width:100%;box-sizing:border-box;padding:9px 11px;border-radius:10px;border:1px solid rgba(255,255,255,.25);background:rgba(255,255,255,.08);color:inherit;margin-top:10px" />' +
+    '<div style="display:flex;gap:8px;margin-top:12px"><button data-sy-lyric-edit-save style="flex:1;padding:10px;border-radius:10px;border:0;background:#f59e0b;color:#111827;font-weight:700">保存这句</button><button data-sy-lyric-edit-del style="padding:10px 14px;border-radius:10px;border:1px solid rgba(255,255,255,.3);background:transparent;color:inherit">恢复原词</button></div>';
+  syAiResolveId(now.name, now.artists || "").then(function (hit) {
+    var id = hit ? hit.id : 0;
+    if (!id) { body.querySelector("#sy-lyric-edit-line").innerHTML = '<option value="">这首歌还没取到 id，改不了</option>'; return; }
+    Actions.lyric({ id: id }).then(function (lr) {
+      var lines = (lr && lr.lines) || [];
+      var sel = body.querySelector("#sy-lyric-edit-line");
+      if (!lines.length) { sel.innerHTML = '<option value="">这首歌没有歌词</option>'; return; }
+      sel.innerHTML = lines.map(function (l, i) { return '<option value="' + i + '">' + (i + 1) + ". " + String(l.text || "").replace(/</g, "&lt;").slice(0, 24) + "</option>"; }).join("");
+      var fill = function () {
+        var i = Number(sel.value || 0);
+        var tx = body.querySelector("#sy-lyric-edit-text");
+        if (lines[i]) tx.value = lines[i].text || "";
+      };
+      sel.addEventListener("change", fill);
+      fill();
+      var save = body.querySelector("[data-sy-lyric-edit-save]");
+      if (save) save.addEventListener("click", function () {
+        var i = Number(sel.value || 0);
+        var nt = (body.querySelector("#sy-lyric-edit-text").value || "").trim();
+        var ntr = (body.querySelector("#sy-lyric-edit-trans").value || "").trim();
+        if (!nt) { syAiToast("改后的歌词不能为空"); return; }
+        var r = syLyricEdit2922(id, i, nt, ntr === "" ? undefined : ntr);
+        syAiToast(r.ok ? "改好了，下次打开还是这句" : (r.why || "没改成"));
+      });
+      var del = body.querySelector("[data-sy-lyric-edit-del]");
+      if (del) del.addEventListener("click", function () {
+        var i = Number(sel.value || 0);
+        syLyricEditDelete2922(id, i);
+        syAiToast("已恢复原词");
+      });
+    }).catch(function () { body.querySelector("#sy-lyric-edit-line").innerHTML = '<option value="">歌词没取到</option>'; });
+  });
+}
+// fix47（2.9.22 歌曲信息纠错）：歌名/歌手/封面错了，一键报上去，AI 改好
+// ——先说清：这里没有网易云的写库权限，改的只是本机显示（歌单和播放页
+// 马上变，下次打开还记着），同时把这条报上去记在“已上报纠错”里；网易
+// 云库里的原数据改不了。
+function sySongFix2922(patch) {
+  var now = syAiNowSong();
+  var name = String((patch && patch.name) || (now && now.name) || "").trim();
+  var artists = String((patch && patch.artists) || (now && now.artists) || "").trim();
+  if (!name) return { ok: false, why: "先放一首歌" };
+  var fix = {};
+  if (patch && patch.newName) fix.name = String(patch.newName).trim();
+  if (patch && patch.newArtists) fix.artists = String(patch.newArtists).trim();
+  if (patch && patch.newCover) fix.cover = String(patch.newCover).trim();
+  if (!fix.name && !fix.artists && !fix.cover) return { ok: false, why: "先写上改成什么" };
+  fix.at = Date.now();
+  var all = {};
+  try { all = JSON.parse(localStorage.getItem("shiyin-song-fixes-v1") || "{}") || {}; } catch (e) {}
+  var key = "k:" + syAi299bNormKey(name, artists);
+  all[key] = fix;
+  if (patch && patch.id) all[Number(patch.id)] = fix;
+  try { localStorage.setItem("shiyin-song-fixes-v1", JSON.stringify(all)); } catch (e) {}
+  return { ok: true, key: key, fix: fix, note: "已改好本机显示（歌单和播放页马上变），也记在已上报纠错里；网易云库里的原数据改不了。" };
+}
+function sySongFixApplyToSong(s0) {
+  try {
+    var all = JSON.parse(localStorage.getItem("shiyin-song-fixes-v1") || "{}") || {};
+    var fix = null;
+    if (s0.id && all[s0.id]) fix = all[s0.id];
+    if (!fix) { var key = "k:" + syAi299bNormKey(s0.name, s0.artists || ""); if (all[key]) fix = all[key]; }
+    if (fix) {
+      if (fix.name) s0.name = fix.name;
+      if (fix.artists) s0.artists = fix.artists;
+      if (fix.cover) s0.cover = fix.cover;
+      s0.fixed = true;
+    }
+  } catch (e) {}
+  return s0;
+}
+function sySongFixApply2922() {
+  // 播放页正在放的歌：标题、歌手、封面按本机纠错重写（只在不同时才动，
+  // 不然每 2 秒刷一次会打断选中/复制）。fix47：标题可能在页面上出现多
+  // 处（播放页、全屏歌词、迷你栏），只改第一处会漏——逐个标题找它自己
+  // 的歌手（先找相邻兄弟，再找同容器），有纠错的就重写，没纠错的不动。
+  try {
+    var all = {};
+    try { all = JSON.parse(localStorage.getItem("shiyin-song-fixes-v1") || "{}") || {}; } catch (e) {}
+    var keys = Object.keys(all);
+    if (!keys.length) return;
+    var titles = document.querySelectorAll(".np-title");
+    titles.forEach(function (t) {
+      var name = (t.textContent || "").trim();
+      if (!name) return;
+      var art = null;
+      var sib = t.nextElementSibling;
+      while (sib && !art) { if (sib.classList && sib.classList.contains("np-artist")) art = sib; sib = sib.nextElementSibling; }
+      if (!art) { sib = t.previousElementSibling; while (sib && !art) { if (sib.classList && sib.classList.contains("np-artist")) art = sib; sib = sib.previousElementSibling; } }
+      if (!art) { var p = t.parentElement; while (p && !art) { art = p.querySelector(".np-artist"); p = p.parentElement; } }
+      var artists = art ? (art.textContent || "").trim() : "";
+      if (!artists) { try { var now0 = syAiNowSong(); artists = (now0 && now0.artists) || ""; } catch (e0) {} }
+      var fix = all["k:" + syAi299bNormKey(name, artists || "")];
+      if (!fix) return;
+      if (fix.name && t.textContent.trim() !== fix.name) t.textContent = fix.name;
+      if (art && fix.artists && art.textContent.trim() !== fix.artists) art.textContent = fix.artists;
+    });
+    try {
+      var now = syAiNowSong();
+      if (now && now.name) {
+        var fix2 = all["k:" + syAi299bNormKey(now.name, now.artists || "")];
+        if (fix2 && fix2.cover) {
+          var cov = document.querySelector(".np-cover-frame img");
+          if (cov && cov.getAttribute("src") !== fix2.cover) cov.setAttribute("src", fix2.cover);
+        }
+      }
+    } catch (e2) {}
+  } catch (e) {}
+}
+function sySongFixOpen2922() {
+  var now = syAiNowSong();
+  if (!now || !now.name) { syAiToast("先放一首歌"); return; }
+  var body = syAiOpenPanel("歌曲信息纠错", now.name + " — " + (now.artists || ""));
+  body.innerHTML = '<div style="font-size:13px;opacity:.8;line-height:1.7">歌名/歌手/封面错了，写上改成什么：本机显示马上改，下次打开还记着；同时记在“已上报纠错”里。网易云库里的原数据改不了，如实说。</div>' +
+    '<input id="sy-songfix-name" type="text" placeholder="正确的歌名（可空）" style="width:100%;box-sizing:border-box;padding:9px 11px;border-radius:10px;border:1px solid rgba(255,255,255,.25);background:rgba(255,255,255,.08);color:inherit;margin-top:10px" />' +
+    '<input id="sy-songfix-artists" type="text" placeholder="正确的歌手（可空）" style="width:100%;box-sizing:border-box;padding:9px 11px;border-radius:10px;border:1px solid rgba(255,255,255,.25);background:rgba(255,255,255,.08);color:inherit;margin-top:10px" />' +
+    '<input id="sy-songfix-cover" type="text" placeholder="正确的封面地址（可空）" style="width:100%;box-sizing:border-box;padding:9px 11px;border-radius:10px;border:1px solid rgba(255,255,255,.25);background:rgba(255,255,255,.08);color:inherit;margin-top:10px" />' +
+    '<button data-sy-songfix-save style="width:100%;margin-top:12px;padding:11px;border-radius:10px;border:0;background:#f59e0b;color:#111827;font-weight:700">报上去并改好本机显示</button>';
+  var save = body.querySelector("[data-sy-songfix-save]");
+  if (save) save.addEventListener("click", function () {
+    var r = sySongFix2922({ newName: body.querySelector("#sy-songfix-name").value, newArtists: body.querySelector("#sy-songfix-artists").value, newCover: body.querySelector("#sy-songfix-cover").value });
+    syAiToast(r.ok ? "已改好本机显示" : (r.why || "没改成"));
+  });
+}
+// fix48（2.9.22 播放页自己排）：歌词放前面（窄屏竖排时）/ 按钮松紧 /
+// 封面大小，调完保存，存在本机，启动时就应用。
+function syNpLayout2922() {
+  try { return JSON.parse(localStorage.getItem("shiyin-np-layout-v1") || "null") || { lyricsFirst: false, buttons: "roomy", coverSize: "normal" }; } catch (e) { return { lyricsFirst: false, buttons: "roomy", coverSize: "normal" }; }
+}
+function syNpLayoutApply2922() {
+  var L = syNpLayout2922();
+  var css = "";
+  if (L.lyricsFirst) css += "@media (max-width: 820px){ .np-col-lyrics{order:-1 !important} }";
+  if (L.buttons === "compact") css += ".np-bottom button{padding:6px 8px !important;margin:0 2px !important} .np-title{font-size:21px !important}";
+  if (L.coverSize === "large") css += ".np-cover-frame{width:min(92vw,520px) !important}";
+  var el = document.getElementById("sy-np-layout-style");
+  if (!css) { if (el) el.remove(); return; }
+  if (!el) { el = document.createElement("style"); el.id = "sy-np-layout-style"; document.head.appendChild(el); }
+  el.textContent = css;
+}
+function syNpLayoutOpen2922() {
+  var body = syAiOpenPanel("播放页自己排", "歌词放前面 / 按钮松紧 / 封面大小，调完保存，存在本机");
+  var L = syNpLayout2922();
+  var render = function () {
+    body.innerHTML = "";
+    var mk = function (label, value, fn) {
+      var row = document.createElement("div");
+      row.style.cssText = "display:flex;align-items:center;gap:8px;margin-top:10px;font-size:14px;";
+      var nm = document.createElement("span"); nm.style.flex = "1"; nm.textContent = label;
+      var b = document.createElement("button"); b.textContent = value;
+      b.style.cssText = "padding:8px 14px;border-radius:10px;border:1px solid rgba(255,255,255,.3);background:rgba(255,255,255,.08);color:inherit";
+      b.addEventListener("click", fn);
+      row.appendChild(nm); row.appendChild(b); body.appendChild(row);
+    };
+    mk("歌词放前面（窄屏）", L.lyricsFirst ? "歌词在上" : "封面在上", function () { L.lyricsFirst = !L.lyricsFirst; render(); });
+    mk("按钮松紧", L.buttons === "compact" ? "紧凑" : "宽松", function () { L.buttons = L.buttons === "compact" ? "roomy" : "compact"; render(); });
+    mk("封面大小", L.coverSize === "large" ? "大" : "正常", function () { L.coverSize = L.coverSize === "large" ? "normal" : "large"; render(); });
+    var save = document.createElement("button");
+    save.textContent = "保存播放页排布";
+    save.style.cssText = "width:100%;margin-top:14px;padding:11px;border-radius:10px;border:0;background:#f59e0b;color:#111827;font-weight:700";
+    save.addEventListener("click", function () { try { localStorage.setItem("shiyin-np-layout-v1", JSON.stringify(L)); } catch (e) {} syNpLayoutApply2922(); syAiToast("播放页排布已保存"); });
+    body.appendChild(save);
+  };
+  render();
+}
+// fix49（2.9.22 首页自己排）：按标题找首页区块（h1/h2/h3 最近的 section，
+// 没有 section 就取父级），调顺序、藏入口，存在本机。没有标题的区块排
+// 不了，面板里会写清楚。顺序按同一父级里的区块物理重排（order 在 block
+// 布局下不起作用，所以直接挪节点）。
+function syHomeLayout2922() {
+  try { return JSON.parse(localStorage.getItem("shiyin-home-layout-v1") || "null") || { order: [], hidden: [] }; } catch (e) { return { order: [], hidden: [] }; }
+}
+function syHomeSections2922() {
+  var out = [];
+  try {
+    document.querySelectorAll("[data-sy-home-seen]").forEach(function (el) { el.removeAttribute("data-sy-home-seen"); });
+    var heads = document.querySelectorAll("h1,h2,h3");
+    heads.forEach(function (h) {
+      var tx = (h.textContent || "").trim();
+      if (!tx || tx.length > 24) return;
+      var sec = h.closest("section") || h.parentElement;
+      if (!sec || sec.getAttribute("data-sy-home-seen")) return;
+      sec.setAttribute("data-sy-home-seen", "1");
+      out.push({ title: tx, el: sec });
+    });
+  } catch (e) {}
+  return out;
+}
+function syHomeLayoutApply2922() {
+  try {
+    var L = syHomeLayout2922();
+    var secs = syHomeSections2922();
+    secs.forEach(function (s) { s.el.style.display = (L.hidden || []).indexOf(s.title) >= 0 ? "none" : ""; });
+    var parents = [];
+    secs.forEach(function (s) {
+      var p = s.el.parentElement;
+      if (!p) return;
+      var g = null;
+      for (var i = 0; i < parents.length; i++) if (parents[i].el === p) { g = parents[i]; break; }
+      if (!g) { g = { el: p, items: [] }; parents.push(g); }
+      g.items.push(s);
+    });
+    parents.forEach(function (g) {
+      var order = L.order || [];
+      g.items.sort(function (a, b) {
+        var ia = order.indexOf(a.title), ib = order.indexOf(b.title);
+        if (ia < 0) ia = 999; if (ib < 0) ib = 999;
+        return ia - ib;
+      });
+      g.items.forEach(function (s) { g.el.appendChild(s.el); });
+    });
+  } catch (e) {}
+}
+function syHomeLayoutOpen2922() {
+  var body = syAiOpenPanel("首页自己排", "点上下箭头调顺序；藏起来的入口随时能恢复");
+  var L = syHomeLayout2922();
+  var order = (L.order || []).slice();
+  var hidden = (L.hidden || []).slice();
+  var secs = syHomeSections2922();
+  var titles = secs.map(function (s) { return s.title; });
+  order = order.filter(function (t) { return titles.indexOf(t) >= 0; });
+  titles.forEach(function (t) { if (order.indexOf(t) < 0) order.push(t); });
+  var render = function () {
+    body.innerHTML = "";
+    var note = document.createElement("div");
+    note.style.cssText = "font-size:13px;opacity:.8;line-height:1.7";
+    note.textContent = "只列出有标题的首页区块（" + titles.length + " 个）。没有标题的区块排不了。";
+    body.appendChild(note);
+    order.forEach(function (t, i) {
+      var row = document.createElement("div");
+      row.style.cssText = "display:flex;align-items:center;gap:6px;margin-top:8px;font-size:14px;";
+      var nm = document.createElement("span"); nm.style.flex = "1"; nm.textContent = (hidden.indexOf(t) >= 0 ? "（已藏）" : "") + t;
+      var mk = function (label, fn) { var b = document.createElement("button"); b.textContent = label; b.style.cssText = "padding:6px 10px;border-radius:8px;border:1px solid rgba(255,255,255,.3);background:transparent;color:inherit"; b.addEventListener("click", fn); return b; };
+      row.appendChild(nm);
+      row.appendChild(mk("↑", function () { if (i > 0) { var tmp = order[i - 1]; order[i - 1] = order[i]; order[i] = tmp; render(); } }));
+      row.appendChild(mk("↓", function () { if (i < order.length - 1) { var tmp = order[i + 1]; order[i + 1] = order[i]; order[i] = tmp; render(); } }));
+      row.appendChild(mk(hidden.indexOf(t) >= 0 ? "恢复" : "隐藏", function () { var ix = hidden.indexOf(t); if (ix >= 0) hidden.splice(ix, 1); else hidden.push(t); render(); }));
+      body.appendChild(row);
+    });
+    var save = document.createElement("button");
+    save.textContent = "保存首页排布";
+    save.style.cssText = "width:100%;margin-top:14px;padding:11px;border-radius:10px;border:0;background:#f59e0b;color:#111827;font-weight:700";
+    save.addEventListener("click", function () { try { localStorage.setItem("shiyin-home-layout-v1", JSON.stringify({ order: order, hidden: hidden })); } catch (e) {} syHomeLayoutApply2922(); syAiToast("首页排布已保存"); });
+    body.appendChild(save);
+  };
+  render();
+}
+// fix52（2.9.22 歌曲故事卡）：每首歌一张故事卡——出处（哪部番/剧/电影/
+// 专辑、OP/ED、剧情）+ 故事。走现成的讲解/故事管线：先预热（24h 缓存），
+// 再读缓存里的故事。找不到出处就讲歌词和故事，不编——卡片上会写“没找
+// 到这首歌的出处”。没有 AI 密钥就生成不了，如实说。
+function syStoryCard2922(song) {
+  var now = song || syAiNowSong();
+  if (!now || !now.name) return Promise.resolve({ ok: false, why: "先放一首歌" });
+  return syAiResolveId(now.name, now.artists || "").then(function (hit) {
+    var id = hit ? hit.id : 0;
+    return syAiWarmStoryById(id, now.name, now.artists || "").then(function () {
+      var story = "";
+      try { var hit2 = JSON.parse(localStorage.getItem("shiyin-story295-" + id) || "null"); if (hit2 && hit2.story) story = String(hit2.story); } catch (e) {}
+      if (!story) return { ok: false, why: "故事没生成出来（可能没设 AI 密钥：设置 → AI 助手）", song: now.name, artists: now.artists || "" };
+      var origin = "";
+      var m = story.match(/([^\n。]{0,60}(?:番|剧|电影|专辑|OP|ED|片头|片尾|主题曲|游戏)[^\n。]{0,60})/);
+      if (m) origin = m[1].trim();
+      var notFound = /没找到|找不到|不知道|不确定|无法确定|没有查到/.test(story);
+      return { ok: true, song: now.name, artists: now.artists || "", origin: (!notFound && origin) ? origin : "", originFound: !!(origin && !notFound), story: story, note: (!origin || notFound) ? "没找到这首歌是哪部番/剧的歌，这里只讲歌词和故事，不编出处。" : "" };
+    });
+  }).catch(function () { return { ok: false, why: "故事没取到" }; });
+}
+function syStoryCardOpen2922() {
+  var now = syAiNowSong();
+  var body = syAiOpenPanel("歌曲故事卡", (now && now.name) ? now.name + " — " + (now.artists || "") : "");
+  body.innerHTML = '<div style="font-size:13px;opacity:.8">正在取故事…</div>';
+  syStoryCard2922().then(function (r) {
+    if (!r.ok) { body.innerHTML = '<div style="font-size:14px;line-height:1.8">' + String(r.why || "没取到").replace(/</g, "&lt;") + '</div>'; return; }
+    var esc = function (x) { return String(x || "").replace(/</g, "&lt;"); };
+    body.innerHTML = '<div style="font-size:15px;font-weight:700;line-height:1.6">' + esc(r.song) + ' <span style="opacity:.6;font-weight:400">' + esc(r.artists) + '</span></div>' +
+      (r.originFound ? '<div style="margin-top:10px;font-size:14px;line-height:1.8">出处：' + esc(r.origin) + '</div>' : '<div style="margin-top:10px;font-size:13px;opacity:.75;line-height:1.8">' + esc(r.note) + '</div>') +
+      '<div style="margin-top:10px;font-size:14px;line-height:1.9;white-space:pre-wrap">' + esc(r.story) + '</div>';
+  });
+}
+// fix54-57（2.9.22 材质包）：玻璃 / 金属 / 皮革布艺 / 自然材质，每包都
+// 是整套换——播放页、歌词页、底部栏一起换纹理和质感，不是只改个颜色。
+// 纹理是程序生成的 SVG feTurbulence 噪点（有机纹理，不是几何图形；用户
+// 明确不要几何图形当皮肤）。四个现有流体皮肤（黑胶、极简、沉浸、磁带）
+// 一个都不动——材质包是新增的表面层，流体背景照常流动；封面本身这里
+// 完全不碰（不缩放、不脉动、不呼吸、不晃动）。
+var SY_MATERIAL_PACKS = {
+  glass: { name: "玻璃质感包", variants: { frosted: "磨砂玻璃", clear: "清透玻璃", tinted: "彩色玻璃" } },
+  metal: { name: "金属质感包", variants: { brushed: "拉丝金属", matte: "哑光金属" } },
+  leather: { name: "皮革布艺包", variants: { leather: "皮革纹", fabric: "布纹" } },
+  natural: { name: "自然材质包", variants: { wood: "木纹", stone: "石纹", silk: "丝绸" } }
+};
+function syMaterialTex2922(kind) {
+  // 程序纹理：feTurbulence 噪点 data-URI，噪点本身很淡（opacity 0.04-0.08），
+  // 通透不脏，字照样清楚。baseFrequency 决定纹理方向：拉丝/木纹/丝绸是
+  // 拉长的一维噪点，皮革/石纹是均匀颗粒，布纹是横向细密。
+  var head = "data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='140' height='140'><filter id='n'><feTurbulence type='fractalNoise' baseFrequency='";
+  var tail = "' numOctaves='3'/><feColorMatrix type='saturate' values='0'/></filter><rect width='140' height='140' filter='url(%23n)' opacity='";
+  var op = "0.05'/></svg>";
+  var map = {
+    fine: "0.9", brushed: "0.012 0.35", wood: "0.008 0.06", stone: "0.35",
+    silk: "0.01 0.12", leather: "0.55", fabric: "0.9 0.15", matte: "0.7"
+  };
+  var f = map[kind] || map.fine;
+  var o = (kind === "wood" || kind === "leather") ? "0.07" : "0.05";
+  return head + f + tail + o + op;
+}
+function syMaterial2922() {
+  try { return JSON.parse(localStorage.getItem("shiyin-material-v1") || "null") || { pack: "none", variant: "" }; } catch (e) { return { pack: "none", variant: "" }; }
+}
+function syMaterialCss2922(pack, variant) {
+  if (!pack || pack === "none") return "";
+  var tex = "url(\"" + syMaterialTex2922("fine") + "\")";
+  var tint = "linear-gradient(180deg, rgba(255,255,255,.05), rgba(0,0,0,.04))";
+  var blur = "blur(16px) saturate(1.15)";
+  if (pack === "glass") {
+    if (variant === "clear") { tex = "url(\"" + syMaterialTex2922("fine") + "\")"; tint = "linear-gradient(180deg, rgba(255,255,255,.10), rgba(255,255,255,.02))"; blur = "blur(8px) saturate(1.2)"; }
+    else if (variant === "tinted") { tex = "url(\"" + syMaterialTex2922("fine") + "\")"; tint = "linear-gradient(135deg, rgba(180,140,255,.10), rgba(255,180,120,.06))"; blur = "blur(16px) saturate(1.3)"; }
+    else { tex = "url(\"" + syMaterialTex2922("fine") + "\")"; tint = "linear-gradient(180deg, rgba(255,255,255,.07), rgba(0,0,0,.05))"; blur = "blur(20px) saturate(1.15)"; }
+  } else if (pack === "metal") {
+    if (variant === "brushed") { tex = "url(\"" + syMaterialTex2922("brushed") + "\")"; tint = "linear-gradient(90deg, rgba(255,255,255,.07), rgba(255,255,255,0) 50%, rgba(0,0,0,.07))"; blur = "blur(10px) saturate(1.05)"; }
+    else { tex = "url(\"" + syMaterialTex2922("matte") + "\")"; tint = "linear-gradient(180deg, rgba(160,160,170,.08), rgba(0,0,0,.04))"; blur = "blur(10px) saturate(1.0)"; }
+  } else if (pack === "leather") {
+    if (variant === "fabric") { tex = "url(\"" + syMaterialTex2922("fabric") + "\")"; tint = "linear-gradient(180deg, rgba(200,180,150,.06), rgba(0,0,0,.04))"; blur = "blur(12px) saturate(1.1)"; }
+    else { tex = "url(\"" + syMaterialTex2922("leather") + "\")"; tint = "linear-gradient(180deg, rgba(120,80,50,.08), rgba(0,0,0,.05))"; blur = "blur(12px) saturate(1.1)"; }
+  } else if (pack === "natural") {
+    if (variant === "wood") { tex = "url(\"" + syMaterialTex2922("wood") + "\")"; tint = "linear-gradient(180deg, rgba(150,110,70,.09), rgba(0,0,0,.04))"; blur = "blur(12px) saturate(1.1)"; }
+    else if (variant === "stone") { tex = "url(\"" + syMaterialTex2922("stone") + "\")"; tint = "linear-gradient(180deg, rgba(170,175,185,.07), rgba(0,0,0,.04))"; blur = "blur(12px) saturate(1.0)"; }
+    else { tex = "url(\"" + syMaterialTex2922("silk") + "\")"; tint = "linear-gradient(135deg, rgba(255,255,255,.08), rgba(255,255,255,0) 55%, rgba(0,0,0,.05))"; blur = "blur(12px) saturate(1.15)"; }
+  }
+  // 整套换：播放页（.np-stage）、全屏歌词（.lyrics-in）、底部栏（.np-bottom）
+  // 一起上纹理 + 质感渐变 + 细腻毛玻璃；流体 blob 是子元素，不受影响，
+  // 封面本身没有任何规则。
+  return ".np-stage,.lyrics-in,.np-bottom{background-image:" + tex + "," + tint + " !important;background-blend-mode:overlay !important}" +
+    ".np-bottom{backdrop-filter:" + blur + " !important}" +
+    ".np-stage .rounded-2xl,.lyrics-in .rounded-2xl{background-image:" + tex + " !important;background-blend-mode:overlay !important}";
+}
+function syMaterialApply2922() {
+  var M = syMaterial2922();
+  var css = syMaterialCss2922(M.pack, M.variant);
+  var el = document.getElementById("sy-material-style");
+  if (!css) { if (el) el.remove(); return; }
+  if (!el) { el = document.createElement("style"); el.id = "sy-material-style"; document.head.appendChild(el); }
+  el.textContent = css;
+}
+function syMaterialSet2922(pack, variant) {
+  var P = SY_MATERIAL_PACKS[pack];
+  if (!P) return { ok: false, why: "没有这个材质包" };
+  var v = (variant && P.variants[variant]) ? variant : Object.keys(P.variants)[0];
+  try { localStorage.setItem("shiyin-material-v1", JSON.stringify({ pack: pack, variant: v })); } catch (e) {}
+  syMaterialApply2922();
+  return { ok: true, pack: pack, variant: v, name: P.name + " · " + P.variants[v] };
+}
+function syMaterialOff2922() {
+  try { localStorage.setItem("shiyin-material-v1", JSON.stringify({ pack: "none", variant: "" })); } catch (e) {}
+  syMaterialApply2922();
+  return { ok: true };
+}
+function syMaterialOpen2922() {
+  var body = syAiOpenPanel("材质包", "整套换：播放页、歌词页、底部栏一起换；四个流体皮肤不动");
+  var cur = syMaterial2922();
+  body.innerHTML = "";
+  var note = document.createElement("div");
+  note.style.cssText = "font-size:13px;opacity:.8;line-height:1.7";
+  note.textContent = "当前：" + (cur.pack === "none" ? "没用材质包" : (SY_MATERIAL_PACKS[cur.pack].name + " · " + SY_MATERIAL_PACKS[cur.pack].variants[cur.variant]));
+  body.appendChild(note);
+  Object.keys(SY_MATERIAL_PACKS).forEach(function (pk) {
+    var P = SY_MATERIAL_PACKS[pk];
+    var h = document.createElement("div");
+    h.style.cssText = "margin-top:14px;font-size:14px;font-weight:700";
+    h.textContent = P.name;
+    body.appendChild(h);
+    var row = document.createElement("div");
+    row.style.cssText = "display:flex;flex-wrap:wrap;gap:8px;margin-top:8px";
+    Object.keys(P.variants).forEach(function (vk) {
+      var b = document.createElement("button");
+      b.textContent = P.variants[vk];
+      var on = cur.pack === pk && cur.variant === vk;
+      b.style.cssText = "padding:8px 14px;border-radius:10px;border:1px solid rgba(255,255,255,.3);background:" + (on ? "#f59e0b;color:#111827;font-weight:700" : "rgba(255,255,255,.08);color:inherit");
+      b.addEventListener("click", function () { var r = syMaterialSet2922(pk, vk); syAiToast(r.ok ? ("已换成" + r.name) : (r.why || "没换成")); syMaterialOpen2922(); });
+      row.appendChild(b);
+    });
+    body.appendChild(row);
+  });
+  var off = document.createElement("button");
+  off.textContent = "不用材质包（恢复默认）";
+  off.style.cssText = "width:100%;margin-top:16px;padding:11px;border-radius:10px;border:1px solid rgba(255,255,255,.3);background:transparent;color:inherit";
+  off.addEventListener("click", function () { syMaterialOff2922(); syAiToast("已恢复默认"); syMaterialOpen2922(); });
+  body.appendChild(off);
+}
 /* ================= Actions 实现（与服务端 actions.ts 一一对应） ================= */
 
   function verifySession() {
@@ -1484,7 +2000,9 @@ if (!now || !now.name) { syAiWarmLastSong = ""; syAiWarmStable = 0; return Promi
 var key = now.name + "|" + (now.artists || "");
 if (key !== syAiWarmLastSong) { syAiWarmLastSong = key; syAiWarmStable = 1; return Promise.resolve(false); }
 syAiWarmStable++;
-if (syAiWarmStable < 2) return Promise.resolve(false);
+// fix25（2.9.22 AI 更快）：预热 tick 从 5 秒改成 2.5 秒，同一首歌第二
+// 次看到就预热（约 2.5~5 秒，原来 5~10 秒才动手，下一首的讲解常常
+// 还没生成用户就切过去了）。只预热当前这首，换歌重新计时，不浪费。
 if (!loadAiKey()) return Promise.resolve(false);
 return syAiResolveId(now.name, now.artists || "").then(function (id) {
 if (!id) return false;
@@ -1495,7 +2013,7 @@ return syAiWarmStoryById(id, now.name, now.artists || "");
 function syAiStartStoryWarmer() {
 if (syAiWarmerStarted) return;
 syAiWarmerStarted = true;
-try { setInterval(function () { syAiStoryWarmerTick(); }, 5000); } catch (e) {}
+try { setInterval(function () { syAiStoryWarmerTick(); }, 2500); } catch (e) {}
 }
 
   /* ---- 2.9.4 AI 新功能：定时关闭 / 音量快进 / 场景歌单 / 相似歌手 / 逐句讲解 / 背景故事 ----
@@ -1743,7 +2261,10 @@ function xfadeRamp() {
     // 每帧后推锁死，两路音量永远 0。改成按创建时刻计时，8 秒一到就
     // 放手：影子按墙钟淡没，主路按墙钟淡入，弱网也不静默死锁。
     var age = now - (f.ghostT00 || f.ghostT0);
-    var holdGhost = (!gPlaying && age < 3000) || (!mainStarted && age < 8000);
+    // fix24（2.9.22 衔接更顺）：影子还在响、主路还没响时多等一会儿——
+    // 以前 8 秒一到就按墙钟淡没影子，主路又没响，中间断一下；现在放宽
+    // 到 15 秒（弱网缓冲够用了），仍然有硬上限，不会无限等下去。
+    var holdGhost = (!gPlaying && age < 3000) || (!mainStarted && age < 15000);
     if (holdGhost) { f.ghostT0 = now; }
     else if (!gPlaying && fadeAge >= 3000) {
       try { f.ghostEl.pause(); } catch (e2) {}
@@ -1872,19 +2393,24 @@ function xfadeStartFade(plan, ghostEl) {
   var audio = xfadeState.audio;
   var target = xfadeState.userVolume;
   try { if (audio && audio.volume > 0.01) target = audio.volume; } catch (e) {}
+  // fix24：淡入从主路当时的实际音量起（尾巴已经淡到 25% 时就是 0.25），
+  // 不再从 0 起——以前尾巴 25% → 淡入 0%，切歌瞬间音量先掉一截再起来，
+  // 耳朵听到的就是“断一下”。
   // fix14：target 是 0 时分两种——桥接层自己刚静的音（mutedByBridge）
   // 就用上一次真实的用户音量；用户自己静的音就保持 0，不擅自开声。
   if (target <= 0.01) target = xfadeState.mutedByBridge ? (xfadeState.userVolumeGood || 0.7) : 0;
   var now = Date.now();
+  var curVol = 0;
+  try { curVol = audio ? (audio.volume || 0) : 0; } catch (e) {}
   var f = {
     ghostEl: ghostEl || null,
     ghostFrom: ghostEl ? (function () { try { return ghostEl.volume; } catch (e) { return target; } })() : 0,
     ghostDur: plan.fadeOut, ghostT0: now, ghostT00: now,
-    mainFrom: 0, mainTo: target, mainDur: plan.fadeIn,
+    mainFrom: curVol, mainTo: target, mainDur: plan.fadeIn,
     mainT0: now + plan.gap * 1000, curve: plan.curve || "linear",
     lastSet: 0, timer: null,
   };
-  if (audio) { try { audio.volume = 0; f.lastSet = 0; } catch (e) {} }
+  if (audio) { try { audio.volume = curVol; f.lastSet = curVol; } catch (e) {} }
   xfadeState.fade = f;
   xfadeEnsureLoop();
 }
@@ -2118,6 +2644,8 @@ var perfState = { avgMs: 0, worstMs: 0, samples: 0, tier: "full", lightSince: 0,
 // 2.9.6 帧率监测：每帧记耗时，滑动平均；持续慢（>40ms）就降到 light 档
 // （雪花停飘、其余不动），帧率回来 5 秒后升回 full。只量不猜，探针可读。
 function perfSampleLoop() {
+  // fix26：省电模式下不采样帧耗时（rAF 本来就被后台节流，采了也是噪音）。
+  if (syPowerSave2922On()) { try { requestAnimationFrame(perfSampleLoop); } catch (e2) {} return; }
   try {
     var now = 0;
     try { now = performance.now(); } catch (e) { now = Date.now(); }
@@ -2516,6 +3044,17 @@ function blendTuneWithEffect(tuned) {
     return out;
   } catch (e) { return tuned; }
 }
+function syStoryStore2922(key, story) {
+  // fix52：songStory 入口查缓存时还是空的，LLM 回来要存的时候缓存里已经
+  // 有了更新鲜的（预热刚写进来的、用户刚纠错的），这时候不盖。缓存里没
+  // 有或已经过期（>24h）才存；存一样的内容也放行（只是刷新时间）。
+  try {
+    var cur = JSON.parse(localStorage.getItem(key) || "null");
+    if (cur && cur.t && Date.now() - cur.t < 24 * 3600 * 1000 && cur.story && cur.story !== story) return false;
+    localStorage.setItem(key, JSON.stringify({ t: Date.now(), story: story }));
+    return true;
+  } catch (e) { return false; }
+}
 var Actions = {
     getSession: function () { return verifySession(); },
 
@@ -2746,6 +3285,7 @@ var Actions = {
       return cached("daily:" + s.profile.uid + ":" + day, 10 * 60 * 1000, function () {
         return eapi("/api/v3/discovery/recommend/songs", {}, s.cookie).then(function (res) {
           var songs = (((res.json && res.json.data && res.json.data.dailySongs) || []).map(function (x) { return toSong(x); }));
+          try { songs = syRecFilter2922(songs); } catch (e) {}
           return { loggedIn: true, songs: songs };
         });
       });
@@ -2814,6 +3354,7 @@ return out;
             var wt = { applied: 0, source: "estimate" };
             try { wt = syWordTimeApply(lines, id); } catch (e) {}
             var hasYrc = original.some(function (l) { return l.words && l.words.length; });
+            try { lines = syLyricApplyUserEdits2922(id, lines); } catch (e) {}
             return { lines: lines, hasTrans: lines.some(function (l) { return !!l.trans; }), wordSource: wt.applied ? "real" : (hasYrc ? "yrc" : "estimate"), wordRealLines: wt.applied };
           });
       });
@@ -3334,7 +3875,7 @@ var llmDecision = function () {
         try {
           syAiDecisionCache[decKey] = { at: Date.now(), dec: JSON.parse(JSON.stringify(parsed)) };
           var decKeys = Object.keys(syAiDecisionCache);
-          if (decKeys.length > 30) delete syAiDecisionCache[decKeys[0]];
+          if (decKeys.length > 50) delete syAiDecisionCache[decKeys[0]];
         } catch (e) {}
       }
       return parsed;
@@ -3805,7 +4346,7 @@ if (descShort) base += "歌手介绍里是这样写的：" + descShort;
 if (!base || base.replace(/[。；，、\s]/g, "").length < 4) base = "这首歌是《" + (args.name || "这首歌") + "》" + ((args.artists || "") ? "，" + args.artists + "唱的" : "") + "，资料里暂时没写更多，先听听歌词本身。";
 // 2.9.12：兜底讲解也进 24 小时缓存，不然下次点开又要重新等一轮 LLM
 //（探针：LLM 返回空文本时缓存里是空的）。
-try { localStorage.setItem(storyCacheKey, JSON.stringify({ t: Date.now(), story: base })); } catch (e) {}
+try { syStoryStore2922(storyCacheKey, base); } catch (e) {}
 return { story: base, ready: true };
 };
 // 没密钥：先把查到的出处 + 歌词意思老实告诉用户，不编故事；语言标签不写进讲解文字，
@@ -3813,7 +4354,7 @@ return { story: base, ready: true };
 if (!loadAiKey()) {
 var fb = lyricFallback();
 fb.story += "更详细的讲解要填大模型密钥（设置 → AI助手 → 大模型密钥，API 接口开关打开）。";
-try { localStorage.setItem(storyCacheKey, JSON.stringify({ t: Date.now(), story: fb.story })); } catch (e) {}
+try { syStoryStore2922(storyCacheKey, fb.story); } catch (e) {}
 return fb;
 }
 var material = "歌名：《" + (args.name || "") + "》，歌手：" + (args.artists || "") +
@@ -3832,7 +4373,7 @@ var storeStory = function (story) {
 // 2.9.12：空故事不进缓存，免得切歌时缓存命中一个空正文。
 if (!story || !String(story).trim()) return lyricFallback();
 try { story = String(story || "").slice(0, syLearnStoryCap()); } catch (e) {}
-try { localStorage.setItem(storyCacheKey, JSON.stringify({ t: Date.now(), story: story })); } catch (e) {}
+try { syStoryStore2922(storyCacheKey, story); } catch (e) {}
 return { story: story, ready: true };
 };
 return callLLM(prompt, { maxTokens: 500, temperature: 0.8}).then(function (txt) {
@@ -4013,18 +4554,26 @@ return { translations: out};
 if (loadAiKey()) {
 var llmOut = lines.slice();
 var translated = false;
+// fix39（2.9.22 歌词翻译更准）：大模型翻译一直是 10 行一批、只看单批——
+// 歌名、歌手、上一批的语境全没给，日韩语的敬语/人称/时态最容易翻错。
+// 现在每批都带上歌名（歌手）和上一批末两行作语境，外加日韩语注意事项。
+var prevTail2922 = "";
+var trSongCtx2922 = "";
+try { var _tn = syAiNowSong(); if (_tn && _tn.name) trSongCtx2922 = "《" + _tn.name + "》" + ((_tn.artists || "") ? "（" + _tn.artists + "）" : ""); } catch (e) {}
 var llmChain = Promise.resolve();
 batches.forEach(function (b) {
 llmChain = llmChain.then(function () {
 var need = needOf(b);
 if (!need.length) return;
 var src = need.map(function (x) { return x.l;}).join("\n");
-return callLLM("请把下面每行歌词翻译成" + TR_LANGS[target].name + "。这首歌是" + detectSongLanguage(src).label + "歌词，翻译要像歌词一样顺口、有韵味、能唱出来的感觉，不要硬邦邦的直译；双关、比喻按" + TR_LANGS[target].name + "的习惯讲出来。一行原文对应一行译文，只输出译文，不要解释、不要加序号、不要改行数。\n" + src, { maxTokens: 600, temperature: 0.3 }).then(function (txt) {
+var ctx2922 = (trSongCtx2922 ? "歌名是" + trSongCtx2922 + "，结合整首歌的意思翻，不要只看单行；" : "") + "日语注意敬语和口语语气、韩语注意敬语和平语、人称和时态不要翻错；" + (prevTail2922 ? "上文只作语境参考，不用重翻：\n" + prevTail2922 + "\n" : "");
+return callLLM("请把下面每行歌词翻译成" + TR_LANGS[target].name + "。这首歌是" + detectSongLanguage(src).label + "歌词，翻译要像歌词一样顺口、有韵味、能唱出来的感觉，不要硬邦邦的直译；双关、比喻按" + TR_LANGS[target].name + "的习惯讲出来。一行原文对应一行译文，只输出译文，不要解释、不要加序号、不要改行数。" + ctx2922 + "\n" + src, { maxTokens: 600, temperature: 0.3 }).then(function (txt) {
 var parts = String(txt || "").split("\n").map(function (t) { return t.trim(); }).filter(Boolean);
 need.forEach(function (x, k) {
 var t = parts[k] || "";
 if (t) { llmOut[b.start + x.j] = t; translated = true; }
 });
+prevTail2922 = b.chunk.slice(-2).join("\n");
 }).catch(function () { /* 这一批留空，回落后由谷歌补 */});
 });
 });
@@ -7773,14 +8322,40 @@ function aiKaraokeResetForSong() { aiKaraokeHeld = {}; aiKaraokeLang = {}; aiKar
   // 数值探针一定能发现，不会再出现“代码改温和了、探针还按激进量”的
   // 脱节。推力 3% / 漂移 ±2.2% / 二倍频 ±0.7% / 呼吸 ±6%。
   var SY_FLUID_GENTLE = { push: 3, drift: 2.2, harm: 0.7, breathe: 0.06 };
-  function setupFluidRhythm() {
+  // fix26（2.9.22 省电不发烫）：省电模式开关。切后台（页面 hidden）时
+// 自动开：流体 tick 只跑 1/6 帧（约 10fps，还在轻轻动）、帧率采样
+// 停掉；回到前台自动关。音频本身不受影响（AudioContext 本来就
+// 在暂停/隐藏时挂起），播着歌切后台照常响。
+var syPowerSaveOn = false;
+var syStageLightTick = 0;
+// fix31（2.9.22 全屏像 App）：流体色块列表缓存 1 秒——原来每帧都
+// querySelectorAll，播全屏歌词时每帧都在扫 DOM，是卡顿的来源之一。
+var fluidBlobsCache = null;
+var fluidBlobsCacheAt = 0;
+var syPowerSaveTickCount = 0;
+function syPowerSave2922On() { return !!syPowerSaveOn; }
+function syPowerSaveSet2922(on) {
+  syPowerSaveOn = !!on;
+  try { document.body.classList.toggle("sy-power-save", syPowerSaveOn); } catch (e) {}
+  return syPowerSaveOn;
+}
+try { document.addEventListener("visibilitychange", function () { try { syPowerSaveSet2922(document.hidden); } catch (e) {} }); } catch (e) {}
+try { syPowerSaveOn = !!document.hidden; } catch (e) {}
+function setupFluidRhythm() {
     try {
       var txRe = /translate3d\(\s*(-?[0-9.]+)%\s*,\s*(-?[0-9.]+)%\s*,\s*0(px)?\s*\)\s*rotate\(\s*(-?[0-9.]+)deg\s*\)\s*scale\(\s*([0-9.]+)\s*\)/;
       var scRe = /scale\(\s*([0-9.]+)\s*\)/;
       var tick = function () {
         requestAnimationFrame(tick);
+        // fix26：省电模式下流体只跑 1/6 帧（约 10fps），不每帧写 transform。
+        try { if (syPowerSave2922On()) { syPowerSaveTickCount++; if (syPowerSaveTickCount % 6 !== 0) return; } } catch (e) {}
         try {
-          var blobs = document.querySelectorAll("[data-fluid-blob]");
+          var blobs = null;
+          try {
+            var _now = Date.now();
+            if (!fluidBlobsCache || _now - fluidBlobsCacheAt > 1000) { fluidBlobsCache = document.querySelectorAll("[data-fluid-blob]"); fluidBlobsCacheAt = _now; }
+            blobs = fluidBlobsCache;
+          } catch (e) { blobs = document.querySelectorAll("[data-fluid-blob]"); }
           if (!blobs.length) return;
           // 节奏信号：客户端每帧写在封面脉冲上的 scale(1 + pulse*0.014 +
           // energy*0.007)，内联 style 照常能读到（CSS !important 只压住
@@ -7806,6 +8381,17 @@ function aiKaraokeResetForSong() { aiKaraokeHeld = {}; aiKaraokeLang = {}; aiKar
           var pulse = Math.max(0, rhythmState.fast - rhythmState.slow);
           rhythmState.v = Math.min(1, pulse * 1.15 + rhythmState.slow * 0.5);
           var on = rhythmFluidEnabled();
+          // fix53：舞台光跟着节奏轻轻动——透明度 0.06~0.16，平滑跟随，
+          // 每 120 帧才检查一次光层在不在（不每帧扫 DOM）。
+          try {
+            syStageLightTick = (syStageLightTick || 0) + 1;
+            if (syStageLightTick % 120 === 0) {
+              var _st = document.querySelector(".np-stage");
+              if (_st && !_st.querySelector(".sy-stage-light")) { var _sl0 = document.createElement("div"); _sl0.className = "sy-stage-light"; _st.appendChild(_sl0); }
+            }
+            var _sl = document.querySelector(".sy-stage-light");
+            if (_sl) { var _op = 0.06 + Math.min(0.10, (rhythmState.v || 0) * 0.10); if (Math.abs(parseFloat(_sl.style.opacity || "0.08") - _op) > 0.005) _sl.style.opacity = _op.toFixed(3); }
+          } catch (e) {}
           var push = on ? rhythmState.v : 0;
           // 2.9.20 温和版（用户 2026-12-19：太逆天了眼睛痛）：流体不能
           // 只等鼓点推——没鼓点的段落也要轻轻流动、融合分离。慢漂移
@@ -10681,10 +11267,100 @@ function hideLyricBgUI() {
     } catch (e) {}
   }
 
-  function boot() {
+  // fix33（2.9.22 电脑快捷键）：应用内快捷键——空格 播放/暂停，←/→ 上一首/
+// 下一首。只在焦点不在输入框/文本域/下拉框/可编辑区、且没按修饰键
+// （Ctrl/Alt/Cmd）时生效；空格要 preventDefault，不然页面滚动、
+// 按钮还会重复触发一次。Windows 全局媒体键走主进程 globalShortcut
+// → mpNative.onHotkey（见 windows/main.js + preload.js），这里只接回调。
+function syHotkeyToggle2922() {
+  try {
+    var a = null;
+    try { a = musicAudio(); } catch (e) {}
+    if (!a) return { ok: false, why: "no-audio" };
+    if (a.paused) { var p = a.play(); if (p && p.catch) p.catch(function () {}); return { ok: true, action: "play" }; }
+    a.pause();
+    return { ok: true, action: "pause" };
+  } catch (e) { return { ok: false, why: String((e && e.message) || e) }; }
+}
+function syHotkeyStep2922(dir) {
+  try {
+    var label = dir < 0 ? "上一首" : "下一首";
+    var btns = document.querySelectorAll('button[aria-label="' + label + '"]');
+    for (var i = 0; i < btns.length; i++) { try { btns[i].click(); return { ok: true, action: label }; } catch (e) {} }
+    return { ok: false, why: "no-btn" };
+  } catch (e) { return { ok: false, why: String((e && e.message) || e) }; }
+}
+function syHotkeyHandle2922(action) {
+  if (action === "play-pause") return syHotkeyToggle2922();
+  if (action === "next") return syHotkeyStep2922(1);
+  if (action === "prev") return syHotkeyStep2922(-1);
+  return { ok: false, why: "unknown-action" };
+}
+// fix37（2.9.22 切换动画更顺滑）：切页入场——大视图挂载时淡入 + 轻微上浮
+// （弹簧曲线，和切歌入场同一套），只动透明度和位移，不动布局；
+// 800ms 内只触发一次，React 重渲染的小节点不会反复触发。
+var syViewEnterLast = 0;
+function syViewEnter2922() {
+  try {
+    if (syViewEnter2922._done) return;
+    syViewEnter2922._done = true;
+    var ob = new MutationObserver(function (muts) {
+      try {
+        var now = Date.now();
+        if (now - syViewEnterLast < 800) return;
+        for (var i = 0; i < muts.length; i++) {
+          var added = muts[i].addedNodes;
+          for (var j = 0; j < added.length; j++) {
+            var el = added[j];
+            if (el && el.nodeType === 1 && !el.classList.contains("sy-page-enter")) {
+              var r = null;
+              try { r = el.getBoundingClientRect(); } catch (e) {}
+              if (r && r.height > window.innerHeight * 0.5 && r.width > window.innerWidth * 0.5) {
+                el.classList.add("sy-page-enter");
+                syViewEnterLast = now;
+                (function (e2) { setTimeout(function () { try { e2.classList.remove("sy-page-enter"); } catch (e3) {} }, 350); })(el);
+                return;
+              }
+            }
+          }
+        }
+      } catch (e) {}
+    });
+    ob.observe(document.body, { childList: true, subtree: true });
+  } catch (e) {}
+}
+function syHotkeyInit2922() {
+  if (syHotkeyInit2922._done) return;
+  syHotkeyInit2922._done = true;
+  try {
+    document.addEventListener("keydown", function (ev) {
+      try {
+        if (!ev || ev.ctrlKey || ev.altKey || ev.metaKey) return;
+        var t = ev.target || null;
+        var tag = t && t.tagName ? String(t.tagName).toLowerCase() : "";
+        if (tag === "input" || tag === "textarea" || tag === "select" || (t && t.isContentEditable)) return;
+        if (ev.key === " ") { ev.preventDefault(); try { ev.stopPropagation(); } catch (e) {} syHotkeyToggle2922(); }
+        else if (ev.key === "ArrowRight") { ev.preventDefault(); syHotkeyStep2922(1); }
+        else if (ev.key === "ArrowLeft") { ev.preventDefault(); syHotkeyStep2922(-1); }
+      } catch (e) {}
+    });
+  } catch (e) {}
+  // Windows 全局媒体键：主进程发 mp:hotkey，preload 以 onHotkey 暴露。
+  try {
+    if (window.mpNative && window.mpNative.onHotkey) {
+      window.mpNative.onHotkey(function (action) { try { syHotkeyHandle2922(action); } catch (e) {} });
+    }
+  } catch (e) {}
+}
+function boot() {
     try { flyObserver.observe(document.body, { childList: true, subtree: true }); } catch (e) { /* ignore */ }
     try { setup293(); } catch (e) { /* ignore */ }
     setupBackButton();
+    try { syHotkeyInit2922(); } catch (e) {}
+    try { syNpLayoutApply2922(); } catch (e) {}
+    try { syHomeLayoutApply2922(); } catch (e) {}
+    try { syMaterialApply2922(); } catch (e) {}
+    try { syViewEnter2922(); } catch (e) {}
     // 网页版自己的 toast 挂到 window 上后，桥接层复用它。
     // 2.9.10：提示气泡重做——2.9.9 的气泡没有宽度上限，长消息会撑成
     // 一个盖住半屏的大黑椭圆（用户设置页截图：热更新失败那句长消息把
@@ -11046,7 +11722,7 @@ function hideLyricBgUI() {
      仅本机可见，面板里写明。
    - AI 翻唱：没有神经网络变声模型，是 DSP 音高/共振峰变换 + 音色
      预设，面板里写明“AI 变声（DSP 音色变换），不是真人翻唱”。 */
-var SYAI299_VERSION = "2.9.21";
+var SYAI299_VERSION = "2.9.22";
 var SYAI299_STORE = "shiyin-ai299-v1";
 
 /* ---- 共享：cookie / 搜索 / 歌单 ---- */
@@ -12551,6 +13227,28 @@ function syAiRoomDrift(expectedSec, actualSec) {
   var d = expectedSec - actualSec;
   return { drift: +d.toFixed(2), needSeek: Math.abs(d) > 1.5, target: Math.max(0, expectedSec) };
 }
+// fix45（2.9.22 一起听）：粘贴邀请直接进房间——邀请长这样：“我在拾音
+// 一起听《歌名》，房间码 ABC123，14:30:00 准时开始，一起来听。”解析出
+// 房间码、歌名、开始时间。时间只有时分秒，当成今天的这个时间；如果已经
+// 过去了，就按“已经开始了”算（join 时按已过去的秒数追进度，不会等到明天）。
+function syRoomParseInvite2922(text) {
+  var t = String(text || "");
+  var code = "";
+  var m = t.match(/房间码\s*([A-Za-z0-9]{6})/);
+  if (m) code = m[1].toUpperCase();
+  else { var m2 = t.match(/\b([A-Z0-9]{6})\b/); if (m2) code = m2[1]; }
+  var song = "";
+  var ms = t.match(/《([^》]+)》/);
+  if (ms) song = ms[1];
+  var startAt = 0;
+  var mt = t.match(/(\d{1,2}):(\d{2})(?::(\d{2}))?/);
+  if (mt) {
+    var now = new Date();
+    var dt = new Date(now.getFullYear(), now.getMonth(), now.getDate(), Number(mt[1]), Number(mt[2]), Number(mt[3] || 0));
+    startAt = dt.getTime();
+  }
+  return { ok: !!(code && song), code: code, song: song, startAt: startAt };
+}
 function syAiTogetherOpen() {
   var body = syAiOpenPanel("AI 一起听", "和朋友同步听同一首歌，还能发弹幕");
   var now = syAiNowSong();
@@ -12608,8 +13306,23 @@ function syAiTogetherOpen() {
     out.innerHTML = '<div style="font-size:14px;line-height:1.8">进房间：<br/><input id="sy-ai299-room-code" type="text" placeholder="输入 6 位房间码" style="width:130px;padding:9px 11px;border-radius:10px;border:1px solid rgba(255,255,255,.2);background:rgba(255,255,255,.08);color:#fff;font-size:14px;outline:none" /> ' +
       '<input id="sy-ai299-room-song" type="text" placeholder="歌名" value="' + (now ? String(now.name || "").replace(/"/g, "&quot;") : "") + '" style="width:150px;padding:9px 11px;border-radius:10px;border:1px solid rgba(255,255,255,.2);background:rgba(255,255,255,.08);color:#fff;font-size:14px;outline:none" /></div>' +
       '<div style="margin-top:10px">' + syAiBtn("▶ 60 秒后一起开始", "background:#f59e0b;color:#111827") + "</div>";
+    // fix45：粘贴邀请直接进——邀请里已经有房间码、歌名和开始时间，不用
+    // 再手填、不用永远等 60 秒；解析不到才走手填。
+    var invInput = document.createElement("input");
+    invInput.id = "sy-ai299-room-invite";
+    invInput.type = "text";
+    invInput.placeholder = "或者直接粘贴朋友发的邀请（带房间码和歌名）";
+    invInput.style.cssText = "width:100%;box-sizing:border-box;padding:9px 11px;border-radius:10px;border:1px solid rgba(255,255,255,.25);background:rgba(255,255,255,.08);color:inherit;margin-top:10px;";
+    out.appendChild(invInput);
     var go = out.querySelector("[data-sy-ai299-btn]");
     if (go) go.addEventListener("click", function () {
+      var invEl = out.querySelector("#sy-ai299-room-invite");
+      var inv = invEl ? (invEl.value || "").trim() : "";
+      if (inv) {
+        var parsed = syRoomParseInvite2922(inv);
+        if (parsed.ok) { startRoom(parsed.code, parsed.startAt || Date.now(), parsed.song); return; }
+        syAiToast("邀请没解析出来，再看一眼是不是整段复制的"); return;
+      }
       var code = (out.querySelector("#sy-ai299-room-code").value || "").trim().toUpperCase();
       var song = (out.querySelector("#sy-ai299-room-song").value || "").trim();
       if (!code || !song) { syAiToast("房间码和歌名都要填"); return; }
@@ -12943,7 +13656,7 @@ function syAi299bAdaptiveApply(song) {
 }
 function syAi299bAdaptiveTick() {
   try {
-    if (!syAi299bGet("adaptive", false)) return;
+    if (!syAi299bGet("adaptive", true)) return;
     var now = syAiNowSong();
     if (!now || !now.name) return;
     var key = now.name + "|" + (now.artists || "");
@@ -12974,7 +13687,7 @@ function syAi299bAdaptiveTick() {
 }
 function syAi299bAdaptiveOpen() {
   var body = syAiOpenPanel("AI 自适应音效", "听到摇滚自动调重低音、听到民谣自动调清澈人声，不用一首一首调");
-  var on = !!syAi299bGet("adaptive", false);
+  var on = !!syAi299bGet("adaptive", true);
   var now = syAiNowSong();
   body.innerHTML =
     '<div style="font-size:14px;line-height:1.8">正在播：<b>' + (now ? String(now.name || "").replace(/</g, "&lt;") : "（先放一首歌）") + "</b><br/>" +
@@ -12984,7 +13697,7 @@ function syAi299bAdaptiveOpen() {
   var out = body.querySelector("#sy-ai299b-ad-out");
   var btns = body.querySelectorAll("[data-sy-ai299-btn]");
   if (btns[0]) btns[0].addEventListener("click", function () {
-    var cur = !!syAi299bGet("adaptive", false);
+    var cur = !!syAi299bGet("adaptive", true);
     syAi299bSave({ adaptive: !cur });
     syAi299bAdaptive.songKey = "";
     syAi299bAdaptive.pausedSongKey = "";
@@ -13278,7 +13991,13 @@ function syAi299bPhonesList() {
     { model: "小米 Buds 5 Pro", gains: [1, 1, 1, 0, 0, 1, 1, 2, 1, 0], note: "低频补一点，高频提亮" },
     { model: "森海塞尔 Momentum 4", gains: [0, 0, 0, 0, 0, 1, 1, 1, 1, 1], note: "本身偏暖，只提亮高频" },
     { model: "Beats Studio Pro", gains: [0, 0, 0, 0, 1, 1, 1, 2, 2, 1], note: "低频收一点，高频提亮" },
-    { model: "Redmi Buds 6 Pro", gains: [1, 1, 0, 0, 1, 1, 2, 2, 1, 0], note: "低频补一点，人声提亮" }
+    { model: "Redmi Buds 6 Pro", gains: [1, 1, 0, 0, 1, 1, 2, 2, 1, 0], note: "低频补一点，人声提亮" },
+    { model: "Redmi Buds 5", gains: [1, 1, 1, 0, 0, 1, 1, 2, 1, 0], note: "低频补一点，高频提亮" },
+    { model: "小米 Buds 4 Pro", gains: [1, 0, 0, 0, 1, 1, 2, 2, 1, 0], note: "人声贴耳，高频提亮" },
+    { model: "AirPods 4", gains: [1, 1, 0, 0, 0, 1, 2, 2, 1, 1], note: "低频稍多，高频提亮一点" },
+    { model: "Sony WH-1000XM4", gains: [0, 0, 0, 0, 1, 1, 2, 2, 1, 0], note: "低频收一点，中高频提亮" },
+    { model: "JBL Live Pro 2", gains: [1, 2, 1, 0, 0, 0, 1, 2, 2, 1], note: "低频足，人声提亮" },
+    { model: "漫步者 NeoBuds Pro 2", gains: [1, 1, 0, 0, 1, 1, 2, 1, 1, 0], note: "低频补一点，人声贴耳" }
   ];
 }
 function syAi299bPhonesApply(model) {
@@ -13290,6 +14009,20 @@ function syAi299bPhonesApply(model) {
   if (!ap.ok) return { ok: false, why: ap.why };
   syAi299bSave({ phones: model });
   return { ok: true, model: model, note: hit.note, gains: hit.gains };
+}
+// fix38c：耳机适配 A/B 对比——在“当前耳机曲线”和“平直（不开）”之间
+// 一键来回切，耳朵自己判哪个准；再切回耳机曲线时按保存的型号恢复。
+var syPhonesABFlat = false;
+function syPhonesAB2922() {
+  var cur = syAi299bGet("phones", "");
+  if (!cur) return { ok: false, why: "先选一个耳机型号" };
+  syPhonesABFlat = !syPhonesABFlat;
+  if (syPhonesABFlat) {
+    var ap = syAi299bEqApply([0, 0, 0, 0, 0, 0, 0, 0, 0, 0], "phones-ab-flat");
+    return { ok: ap.ok, ab: "flat", note: "现在是平直（没按耳机调），再点一下回到" + cur };
+  }
+  var r = syAi299bPhonesApply(cur);
+  return { ok: r.ok, ab: "phones", model: cur, note: r.ok ? ("回到" + cur + "的曲线") : (r.why || "") };
 }
 function syAi299bPhonesOpen() {
   var body = syAiOpenPanel("AI 耳机适配", "按耳机型号自动调音");
@@ -13436,6 +14169,69 @@ try { invalidateCache("playlist:" + pid);} catch (e) {}
 return { ok: true, removed: trackIds.length};
 }).catch(function (e) { return { ok: false, why: String((e && e.message) || e)};});
 }
+// fix27（2.9.22 歌单自动整理）：在去重/失效分析的基础上，把剩下的歌
+// 按歌手（>=3 首才成组）和风格（xfadeStyleOf 的能量档）分组；一键给
+// 每个分组建一个新歌单（create + add，沿用现成的接口），不用一首首挪。
+// 只建分组歌单，不动原歌单；建之前先把分组列出来让用户看清再点确认。
+function syOrganize2922Plan(tracks) {
+  var rep = syAi299bTidyAnalyze(tracks || []);
+  // fix27：去重只踢多余的那一份——tidy 分析的 dups 里只有多余份（第一份
+  // 留在 ok 里），但按 id 踢会把同 id 的保留份也踢掉（同首歌加了两次时
+  // 歌手只剩 2 首，成不了组）。按对象引用踢，只踢多余份本身。
+  var bad = new Set();
+  rep.dups.forEach(function (g) { (g.tracks || []).forEach(function (t) { bad.add(t); }); });
+  rep.deadTracks.forEach(function (t) { bad.add(t); });
+  var ok = (tracks || []).filter(function (t) { return t && t.id && !bad.has(t); });
+  var byArtist = {}, byStyle = {};
+  ok.forEach(function (t) {
+    var a = String(((t.artists || "").split("/")[0] || "未知歌手")).trim() || "未知歌手";
+    (byArtist[a] = byArtist[a] || []).push(t);
+    var st = "mid";
+    try { st = xfadeStyleOf(t.name, t.artists).energy || "mid"; } catch (e) {}
+    (byStyle[st] = byStyle[st] || []).push(t);
+  });
+  var groups = [];
+  var inGroup = {};
+  Object.keys(byArtist).forEach(function (a) {
+    if (byArtist[a].length >= 3) {
+      groups.push({ kind: "artist", label: a, ids: byArtist[a].map(function (t) { return t.id; }) });
+      byArtist[a].forEach(function (t) { inGroup[t.id] = 1; });
+    }
+  });
+  var styleNames = { high: "燃 / 高能量", low: "安静 / 轻柔", mid: "流行 / 中等" };
+  Object.keys(byStyle).forEach(function (st) {
+    var rest = byStyle[st].filter(function (t) { return !inGroup[t.id]; });
+    if (rest.length >= 5) groups.push({ kind: "style", label: styleNames[st] || st, ids: rest.map(function (t) { return t.id; }) });
+  });
+  return { total: (tracks || []).length, ok: ok.length, dupGroups: rep.dupGroups, dead: rep.dead, groups: groups };
+}
+function syOrganize2922Create(baseName, groups) {
+  if (!groups || !groups.length) return Promise.resolve({ ok: false, why: "没有能分的组（一个歌手至少 3 首、一种风格至少 5 首才成组）" });
+  var cookie = syAiCookie();
+  var created = [];
+  var chain = Promise.resolve();
+  groups.forEach(function (g) {
+    chain = chain.then(function () {
+      var name = String(baseName || "拾音") + " · " + g.label;
+      return eapi("/api/playlist/create", { name: name.slice(0, 30), privacy: 0, type: "NORMAL" }, cookie)
+        .catch(function () { return { json: {} }; })
+        .then(function (res) {
+          var pid = Number(((res.json && res.json.playlist) || {}).id || (res.json && res.json.id) || 0);
+          if (pid <= 0) return;
+          return eapi("/api/playlist/manipulate/tracks", { op: "add", pid: pid, trackIds: JSON.stringify(g.ids), imme: "true" }, cookie)
+            .catch(function () { return { json: {} }; })
+            .then(function (added) {
+              if (Number((added.json && added.json.code) || 0) !== 200) return;
+              created.push({ name: name, pid: pid, count: g.ids.length });
+            });
+        });
+    });
+  });
+  return chain.then(function () {
+    try { invalidateCache("myPlaylists:" + (session && session.profile ? session.profile.uid : 0)); } catch (e) {}
+    return { ok: created.length > 0, created: created, why: created.length ? "" : "网易云没让建分组歌单" };
+  });
+}
 function syAi299bTidyOpen() {
 var body = syAiOpenPanel("AI 歌单整理", "重复、失效、下架自动找出、清理分类");
 body.innerHTML =
@@ -13474,9 +14270,28 @@ html += '<div style="font-size:13px;color:#fbbf24;margin-top:6px">失效的：' 
 }
 if (!dupIds.length &&!deadIds.length) { html += '<div style="color:#34d399;margin-top:8px">这个歌单很干净，不用清理。</div>'; out.innerHTML = html; return;}
 html += '<div style="display:flex;gap:10px;margin-top:12px">' + syAiBtn("确认清理（删重复多出的 + 失效）", "background:#f59e0b;color:#111827") + "</div>" +
-'<div id="sy-ai299b-tidy-done" style="margin-top:8px"></div>';
+'<div id="sy-ai299b-tidy-done" style="margin-top:8px"></div>' +
+'<div style="display:flex;gap:10px;margin-top:10px"><button type="button" data-sy-ai299b-group style="flex:none;border:0;border-radius:999px;background:rgba(255,255,255,.12);color:#fff;font-size:13px;font-weight:700;padding:7px 14px;cursor:pointer">按歌手 / 风格分组建歌单</button></div>' +
+'<div id="sy-ai299b-group-done" style="margin-top:8px"></div>';
 out.innerHTML = html;
 var done = out.querySelector("#sy-ai299b-tidy-done");
+var gdone = out.querySelector("#sy-ai299b-group-done");
+var gbtn = out.querySelector("[data-sy-ai299b-group]");
+if (gbtn) gbtn.addEventListener("click", function () {
+  var plan = syOrganize2922Plan(tracks);
+  if (!plan.groups.length) { gdone.innerHTML = '<span style="color:#fbbf24">分不出组：一个歌手至少 3 首、一种风格至少 5 首才成组。</span>'; return; }
+  gdone.innerHTML = '<span style="color:#9ca3af">准备建 ' + plan.groups.length + ' 个分组歌单：' + plan.groups.map(function (g) { return String(g.label).replace(/</g, "&lt;") + "（" + g.ids.length + " 首）"; }).join("、") + '，点确认就建。</span> ' +
+    '<button type="button" data-sy-ai299b-group-go style="border:0;border-radius:999px;background:#f59e0b;color:#111827;font-size:13px;font-weight:700;padding:7px 14px;cursor:pointer">确认建分组</button>';
+  var go = gdone.querySelector("[data-sy-ai299b-group-go]");
+  if (go) go.addEventListener("click", function () {
+    gdone.innerHTML = '<span style="color:#9ca3af">正在建分组歌单…</span>';
+    syOrganize2922Create(pl ? pl.name : "拾音", plan.groups).then(function (r) {
+      gdone.innerHTML = r.ok
+        ? '<span style="color:#34d399">建好了 ' + r.created.length + ' 个分组歌单：' + r.created.map(function (c) { return String(c.name).replace(/</g, "&lt;"); }).join("、") + '。原歌单没动。</span>'
+        : '<span style="color:#fbbf24">没建成：' + String(r.why || "").replace(/</g, "&lt;") + "</span>";
+    });
+  });
+});
 var btn = out.querySelector("[data-sy-ai299-btn]");
 if (btn) btn.addEventListener("click", function () {
 done.innerHTML = '<span style="color:#9ca3af">正在删…</span>';
@@ -13871,7 +14686,7 @@ card.className = "mb-5 rounded-2xl bg-white shadow-sm";
 card.style.cssText = "padding:16px";
 var rows = SYAI299B_FEATURES.map(function (f) {
 var on = "";
-if (f.id === "adaptive") on = syAi299bGet("adaptive", false)? " · 已开": "";
+if (f.id === "adaptive") on = syAi299bGet("adaptive", true)? " · 已开": "";
 if (f.id === "balance") on = syAi299bGet("balance", false)? " · 已开": "";
 if (f.id === "tempo") { var st = syAi299bTempoState(); if (st.on) on = " · " + st.rate + "×";}
 if (f.id === "phones") { var ph = syAi299bGet("phones", ""); if (ph) on = " · " + ph;}
@@ -15457,6 +16272,7 @@ function syPolishTick() {
   try {
     var now = null;
     try { now = syAiNowSong(); } catch (e) {}
+    try { sySongFixApply2922(); } catch (e) {}
     var key = now ? (now.name + "|" + now.artists) : "";
     var url = syPolishCoverUrl();
     if (key === syPolish.key && url === syPolish.url) return;
@@ -15466,6 +16282,10 @@ function syPolishTick() {
       try {
         var t = document.querySelector(".np-title");
         if (t) { t.classList.remove("sy-song-enter"); void t.offsetWidth; t.classList.add("sy-song-enter"); setTimeout(function () { try { t.classList.remove("sy-song-enter"); } catch (e) {} }, 400); }
+        // fix37：切歌时歌词区也轻轻淡入一次（和标题同一个弹簧曲线），
+        // 不动歌词本身的逐字 timing，只动容器的入场。
+        var li = document.querySelector(".lyrics-in");
+        if (li) { li.classList.remove("sy-song-enter"); void li.offsetWidth; li.classList.add("sy-song-enter"); setTimeout(function () { try { li.classList.remove("sy-song-enter"); } catch (e2) {} }, 400); }
       } catch (e) {}
     }
     if (!url) { syPolish.status = "no-cover"; try { var ov0 = syPolishCurrentOverlay(); syPolishApplyBase(ov0 ? syPolishIsDark(ov0) : false); } catch (e0) {} return; }
@@ -15542,7 +16362,42 @@ function injectPolishStyle() {
     ".lyrics-in .lyric-line[data-active] .np-lyric-main{text-rendering:optimizeLegibility !important}" +
     // 5 暗色暖化：当前行暖白 + 淡淡暖光晕（只在暖暗色下，浅色主题不动）。
     ".sy-warm-dark .lyrics-in .lyric-line[data-active] .np-lyric-main{color:#f6efe4 !important;" +
-    "text-shadow:0 0 18px rgba(255,220,170,.22) !important}";
+    "text-shadow:0 0 18px rgba(255,220,170,.22) !important}" +
+    // fix31 全屏像 App：全屏歌词铺满视口（dvh 防手机浏览器栏吞高），不留
+    // 黑边；横向不许溢出；回弹滚动关掉，滑起来不晃。
+    ".lyrics-in{min-height:100dvh !important;min-height:100svh !important;width:100% !important;max-width:none !important;overflow-x:hidden !important;background-size:cover !important;background-position:center !important}" +
+    "html,body{overscroll-behavior:none !important}" +
+    // fix34 封面更大更有质感：封面框放大（手机 86vw、桌面上限 440px，
+    // 客户端的 width .45s 过渡还在，变大是顺滑过去的），圆角 +6px，
+    // 细腻分层阴影 + 细亮边，像张实体唱片。只改尺寸/圆角/阴影，
+    // 绝不碰封面本身的 transform（[data-cover-pulse] 早已锁死
+    // transform:none，流体只动背景色块，不动封面）。
+    ".np-cover-frame{--np-cover-width:min(86vw,440px) !important;border-radius:calc(var(--np-cover-radius,18px) + 6px) !important;box-shadow:0 24px 60px rgba(0,0,0,.35),0 4px 16px rgba(0,0,0,.22),inset 0 1px 0 rgba(255,255,255,.28) !important}" +
+    ".np-cover-frame img{border-radius:inherit !important}" +
+    // fix35 字体排版更精致：标题 23px/800/1.25 行距，歌手行 15px，
+// 标题和歌手大小拉开；系统字体栈统一（苹方/冬青黑体/微软雅黑/思源）。
+    ".np-title{font-size:23px !important;letter-spacing:.02em !important;font-weight:800 !important;line-height:1.25 !important}" +
+    ".np-title-row{font-size:15px !important;letter-spacing:.01em !important}" +
+    ":root{--np-font:'PingFang SC','Hiragino Sans GB','Microsoft YaHei','Noto Sans SC',system-ui,sans-serif !important}" +
+    // fix36 配色更协调：深色暖一点、文字对比够（暖白 #f7f1e8）；浅色
+    // 柔一点、不刺眼（深灰 #211a15）。只调 --np-* 文字变量，不动功能色；
+    // 选择器里多一级 body，比流体皮肤那份规则更具体，一定赢。
+    "html[data-sy-fluidskin=\"vinyl\"] body .np-stage,html[data-sy-fluidskin=\"vinyl\"] body .lyrics-in,html[data-sy-fluidskin=\"immersive\"] body .np-stage,html[data-sy-fluidskin=\"immersive\"] body .lyrics-in,html[data-sy-fluidskin=\"tape\"] body .np-stage,html[data-sy-fluidskin=\"tape\"] body .lyrics-in{--np-text:#f7f1e8 !important;--np-dim:rgba(247,241,232,.78) !important;--np-sub:rgba(247,241,232,.88) !important;--np-faint:rgba(247,241,232,.55) !important}" +
+    "html[data-sy-fluidskin=\"minimal\"] body .np-stage,html[data-sy-fluidskin=\"minimal\"] body .lyrics-in{--np-text:#211a15 !important;--np-dim:rgba(33,26,21,.66) !important;--np-sub:rgba(33,26,21,.8) !important;--np-faint:rgba(33,26,21,.48) !important}" +
+    // fix37 切换动画更顺滑：页面入场（淡入 + 轻微上浮，弹簧曲线）。
+    "@keyframes sy-page-enter{from{opacity:0;transform:translateY(8px)}to{opacity:1;transform:translateY(0)}}" +
+    ".sy-page-enter{animation:sy-page-enter .3s cubic-bezier(.34,1.56,.64,1)}" +
+    // fix53 播放页光影更美：舞台光层（独立 overlay，不碰封面）：径向暖光，
+    // 透明度跟节奏轻轻动（上限 0.16），慢、柔、不刺眼；当前行淡淡发光。
+    ".sy-stage-light{position:absolute;inset:0;pointer-events:none;z-index:1;background:radial-gradient(60% 45% at 50% 30%,rgba(255,220,170,.55),rgba(255,220,170,0) 70%);opacity:.08;transition:opacity .6s ease}" +
+    ".lyrics-in .lyric-line[data-active] .np-lyric-main{text-shadow:0 0 16px rgba(255,220,170,.18) !important}" +
+    // fix39 原文/罗马音/中文对照更清楚：罗马音小一号、淡一点；中文翻译
+    // 和原文同级但颜色区分开；三行之间行距拉开，不挤。
+    // fix39：老规则 .lyrics-in .np-lyric-roma{13px !important} 和这条同
+    // 特异度、后出现的样式块胜出，.82em/.92em 从没生效过。加 body 前缀
+    // （0,2,1 胜 0,2,0），不管样式块顺序都能赢。
+    "body .lyrics-in .np-lyric-roma{font-size:.82em !important;opacity:.62 !important;letter-spacing:.06em !important;line-height:1.5 !important}" +
+    "body .lyrics-in .np-lyric-trans{font-size:.92em !important;opacity:.85 !important;line-height:1.5 !important}";
   document.head.appendChild(st);
 }
 
@@ -17739,15 +18594,40 @@ function sy2918LocalAutoMatch(fileNames) {
   var jobs = (fileNames || []).map(function (fn) {
     var p = sy2918LocalParseName(fn);
     return syAiSearch(p.name + (p.artists ? " " + p.artists : ""), 3).then(function (hits) {
-      var best = (hits || [])[0] || null;
-      return { file: fn, parsed: p, matched: best ? { id: best.id, name: best.name, artists: best.artists || "", cover: best.cover || "" } : null };
+      // fix44: 不要只取第一个命中——同歌手的不同歌会排在前面（比如搜
+      // “稻香 周杰伦”先回晴天），本地文件就配错了歌词和封面。先找歌名
+      // 和文件名一致的，找不到再退回第一个。
+      var best = null;
+      if (hits && hits.length) {
+        var norm = function (x) { return String(x || "").toLowerCase().replace(/[\s\-_()（）【】\[\]·.]/g, ""); };
+        var want = norm(p.name);
+        for (var i = 0; i < hits.length; i++) { if (norm(hits[i].name) === want) { best = hits[i]; break; } }
+        best = best || hits[0];
+      }
+      if (!best) return { file: fn, parsed: p, matched: null };
+      return { file: fn, parsed: p, matched: { id: best.id, name: best.name, artists: best.artists || "", cover: best.cover || "" } };
     });
   });
   return Promise.all(jobs).then(function (out) {
     var store = sy2918Get("localMatches", {});
-    out.forEach(function (r) { if (r.matched) store[r.file] = { songId: r.matched.id, name: r.matched.name, artists: r.matched.artists, cover: r.matched.cover, at: Date.now() }; });
-    sy2918Set("localMatches", store);
-    return { ok: true, results: out, matchedCount: out.filter(function (r) { return r.matched; }).length, note: "匹配到的是网易云同名歌曲的歌词和封面，存在本机；本地文件本身的播放仍走拾音本地歌曲入口。" };
+    var matched = out.filter(function (r) { return r.matched; });
+    // fix44：配上的不只是封面，还有歌词——给匹配到的歌拉一次歌词（走
+    // 现成的 lyric 动作，带缓存），记下有没有词 + 第一行；一次最多配
+    // 50 首，多了分批（歌词请求多了会撞限流）。
+    var lyricJobs = matched.slice(0, 50).map(function (r) {
+      return Actions.lyric({ id: r.matched.id }).catch(function () { return { lines: [] }; }).then(function (lr) {
+        var lines = (lr && lr.lines) || [];
+        var body = lines.filter(function (l) { return l && l.text && l.text.trim(); });
+        r.matched.hasLyric = body.length > 0;
+        r.matched.lyricFirst = body.length ? body[0].text : "";
+        return r;
+      });
+    });
+    return Promise.all(lyricJobs).then(function () {
+      out.forEach(function (r) { if (r.matched) store[r.file] = { songId: r.matched.id, name: r.matched.name, artists: r.matched.artists, cover: r.matched.cover, hasLyric: !!r.matched.hasLyric, lyricFirst: r.matched.lyricFirst || "", at: Date.now() }; });
+      sy2918Set("localMatches", store);
+      return { ok: true, results: out, matchedCount: matched.length, lyricCount: out.filter(function (r) { return r.matched && r.matched.hasLyric; }).length, note: "匹配到的是网易云同名歌曲的歌词和封面，存在本机；本地文件本身的播放仍走拾音本地歌曲入口。一次最多配 50 首歌的歌词，剩下的下次再配。" };
+    });
   });
 }
 
@@ -17863,7 +18743,10 @@ function sy2918FootprintRecord() {
     var list = sy2918Get("footprints", []);
     var last = list[list.length - 1];
     if (last && last.name === now.name && Date.now() - last.at < 60000) return;
-    list.push({ id: now.id || 0, name: now.name, artists: now.artists || "", at: Date.now() });
+    var _dur = 0;
+    try { var _au = musicAudio(); if (_au && _au.duration && isFinite(_au.duration)) _dur = Math.round(_au.duration); } catch (e) {}
+    if (!_dur) { try { if (xfadeState && xfadeState.lastDurMs) _dur = Math.round(xfadeState.lastDurMs / 1000); } catch (e2) {} }
+    list.push({ id: now.id || 0, name: now.name, artists: now.artists || "", at: Date.now(), dur: _dur });
     if (list.length > 2000) list = list.slice(-2000);
     sy2918Set("footprints", list);
   } catch (e) {}
@@ -17881,6 +18764,63 @@ function sy2918FootprintStats() {
   });
   var top = Object.keys(count).map(function (k) { var p = k.split("｜"); return { name: p[0], artists: p[1] || "", times: count[k] }; }).sort(function (a, b) { return b.times - a.times; }).slice(0, 10);
   return { todayCount: todayList.length, today: todayList.slice(-20).reverse(), weekTop: top, total: list.length };
+}
+// fix42（2.9.22 听歌回顾）：按周/月汇总——听了多少首、多少分钟、最常听
+// 的歌和歌手、听得最多的一天、那天的心情。心情是按当天听得最多的歌的
+// 风格推断的（安静治愈/燃/轻快流行），不是实录，卡片上会写清楚。
+// 分钟数只算带时长（dur）的记录——2.9.22 起才记时长，老记录没有时长
+// 就不算，所以分钟数是下限，结果里会注明“只算了 x/y 条”。
+function syReview2922(period) {
+  var days = period === "month" ? 30 : 7;
+  var since = Date.now() - days * 86400000;
+  var list = sy2918Get("footprints", []).filter(function (r) { return r && r.at >= since; });
+  var bySong = {}, byArtist = {}, byDay = {};
+  var minutes = 0, withDur = 0;
+  list.forEach(function (r) {
+    var k = r.name + "｜" + (r.artists || "");
+    bySong[k] = (bySong[k] || 0) + 1;
+    var a0 = String(r.artists || "").split("/")[0].trim() || "未知歌手";
+    byArtist[a0] = (byArtist[a0] || 0) + 1;
+    var d = sy2918TodayStr(new Date(r.at));
+    byDay[d] = (byDay[d] || 0) + 1;
+    if (r.dur && r.dur > 0) { minutes += r.dur / 60; withDur++; }
+  });
+  var top = function (m, n) { return Object.keys(m).map(function (k) { return { name: k, times: m[k] }; }).sort(function (a, b) { return b.times - a.times; }).slice(0, n); };
+  var topSongs = top(bySong, 5).map(function (x) { var p = x.name.split("｜"); return { name: p[0], artists: p[1] || "", times: x.times }; });
+  var topArtists = top(byArtist, 5);
+  var bestDay = Object.keys(byDay).sort(function (a, b) { return byDay[b] - byDay[a]; })[0] || "";
+  var mood = "";
+  try { if (topSongs.length) { var e0 = xfadeStyleOf(topSongs[0].name, topSongs[0].artists).energy; mood = e0 === "low" ? "安静治愈" : e0 === "high" ? "燃" : "轻快流行"; } } catch (e) {}
+  return { ok: true, period: period, days: days, plays: list.length, minutes: Math.round(minutes), withDur: withDur, minutesNote: withDur < list.length ? ("分钟数只算了 " + withDur + "/" + list.length + " 条带时长的记录（2.9.22 起才记时长），是下限") : "", topSongs: topSongs, topArtists: topArtists, bestDay: bestDay, bestDayPlays: bestDay ? byDay[bestDay] : 0, mood: mood };
+}
+// fix51（2.9.22 听歌日历）：按月给每一天汇总——听了几首、最常听的歌、
+// 分钟、当天的心情（同 fix42，是按当天主导风格推断的，不是实录）。
+// month 是 1-12；返回 days: {"2026-12-20": {plays, topSong, topArtist, minutes, mood}}。
+function syCalendar2922(year, month) {
+  var days = {};
+  var list = sy2918Get("footprints", []);
+  list.forEach(function (r) {
+    var d = new Date(r.at);
+    if (d.getFullYear() !== year || d.getMonth() + 1 !== month) return;
+    var key = sy2918TodayStr(d);
+    var g = days[key] || (days[key] = { plays: 0, minutes: 0, songs: {}, artists: {} });
+    g.plays++;
+    if (r.dur && r.dur > 0) g.minutes += r.dur / 60;
+    var k = r.name + "｜" + (r.artists || "");
+    g.songs[k] = (g.songs[k] || 0) + 1;
+    var a0 = String(r.artists || "").split("/")[0].trim() || "未知歌手";
+    g.artists[a0] = (g.artists[a0] || 0) + 1;
+  });
+  Object.keys(days).forEach(function (k) {
+    var g = days[k];
+    var topS = Object.keys(g.songs).sort(function (a, b) { return g.songs[b] - g.songs[a]; })[0] || "";
+    var p = topS.split("｜");
+    var topA = Object.keys(g.artists).sort(function (a, b) { return g.artists[b] - g.artists[a]; })[0] || "";
+    var mood = "";
+    try { var e0 = xfadeStyleOf(p[0] || "", p[1] || "").energy; mood = e0 === "low" ? "安静治愈" : e0 === "high" ? "燃" : "轻快流行"; } catch (e) {}
+    days[k] = { plays: g.plays, minutes: Math.round(g.minutes), topSong: p[0] || "", topArtist: topA, mood: mood };
+  });
+  return { ok: true, year: year, month: month, days: days };
 }
 
 /* ---------- 歌手关注和新歌提醒（无推送，打开时查） ---------- */
@@ -17988,8 +18928,8 @@ function sy2918ShareImageBuild(pl, qrDataUrl) {
   if (qrDataUrl) {
     var img = new Image();
     return new Promise(function (resolve) {
-      img.onload = function () { ctx.drawImage(img, 64, H - 330, 240, 240); ctx.fillStyle = "#c9b8a3"; ctx.font = "28px sans-serif"; ctx.fillText("微信 / 浏览器扫码收听", 330, H - 210); ctx.fillStyle = "#8a7a68"; ctx.font = "24px sans-serif"; ctx.fillText(link, 330, H - 160); resolve(cv.toDataURL("image/png")); };
-      img.onerror = function () { ctx.fillStyle = "#c9b8a3"; ctx.font = "30px sans-serif"; ctx.fillText(link, 64, H - 220); ctx.fillStyle = "#8a7a68"; ctx.font = "26px sans-serif"; ctx.fillText("二维码生成失败（没联网），复制链接也能听", 64, H - 170); resolve(cv.toDataURL("image/png")); };
+      img.onload = function () { try { var _cim = syShareCoverImg2922(pl); if (_cim) ctx.drawImage(_cim, W - 244, 60, 180, 180); } catch (e) {} ctx.drawImage(img, 64, H - 330, 240, 240); ctx.fillStyle = "#c9b8a3"; ctx.font = "28px sans-serif"; ctx.fillText("微信 / 浏览器扫码收听", 330, H - 210); ctx.fillStyle = "#8a7a68"; ctx.font = "24px sans-serif"; ctx.fillText(link, 330, H - 160); resolve(cv.toDataURL("image/png")); };
+      img.onerror = function () { try { var _cim2 = syShareCoverImg2922(pl); if (_cim2) ctx.drawImage(_cim2, W - 244, 60, 180, 180); } catch (e) {} ctx.fillStyle = "#c9b8a3"; ctx.font = "30px sans-serif"; ctx.fillText(link, 64, H - 220); ctx.fillStyle = "#8a7a68"; ctx.font = "26px sans-serif"; ctx.fillText("二维码生成失败（没联网），复制链接也能听", 64, H - 170); resolve(cv.toDataURL("image/png")); };
       img.src = qrDataUrl;
     });
   }
@@ -17997,7 +18937,128 @@ function sy2918ShareImageBuild(pl, qrDataUrl) {
   ctx.fillText(link, 64, H - 220);
   ctx.fillStyle = "#8a7a68"; ctx.font = "26px sans-serif";
   ctx.fillText("没联网时没有二维码，复制链接也能听", 64, H - 170);
-  return Promise.resolve(cv.toDataURL("image/png"));
+  // fix41：没二维码时等一等封面（最多 1.5 秒），封面到了就画在右上角。
+  return new Promise(function (resolve) {
+    var done = false;
+    var fin = function () { if (done) return; done = true; resolve(cv.toDataURL("image/png")); };
+    try {
+      var _cov = (pl.cover || (((pl.songs || [])[0] || {}).cover || ""));
+      if (_cov) {
+        var _im = new Image(); _im.crossOrigin = "anonymous";
+        _im.onload = function () { try { ctx.drawImage(_im, W - 244, 60, 180, 180); } catch (e) {} fin(); };
+        _im.onerror = function () { fin(); };
+        setTimeout(fin, 1500);
+        _im.src = _cov;
+        return;
+      }
+    } catch (e) {}
+    fin();
+  });
+}
+// fix41（2.9.22 分享更好看）：分享一首歌 / 一句歌词的卡片——封面大图 +
+// 歌名/歌手 + 歌词行，暖底；封面加载失败就画渐变块，不留破图。
+// 歌单分享图也带封面（歌单封面，没有就用第一首歌的封面），右上角。
+function syShareCoverImg2922(pl) {
+  // 同步取封面图：只有浏览器缓存里已经有了才能立刻画（页面上显示过
+  // 的封面一般都在缓存里）；没缓存就返回 null，调用方不硬等。
+  try {
+    var u = (pl && pl.cover) || (((pl && pl.songs) || [])[0] || {}).cover || "";
+    if (!u) return null;
+    var im = new Image();
+    im.src = u;
+    if (im.complete && im.naturalWidth) return im;
+  } catch (e) {}
+  return null;
+}
+function syShareSong2922(song, lyricLine) {
+  var W = 1080, H = 1500;
+  var cv = document.createElement("canvas"); cv.width = W; cv.height = H;
+  var ctx = cv.getContext("2d");
+  var g = ctx.createLinearGradient(0, 0, 0, H);
+  g.addColorStop(0, "#171310"); g.addColorStop(1, "#3d2b1f");
+  ctx.fillStyle = g; ctx.fillRect(0, 0, W, H);
+  var name = String((song && song.name) || "未知歌曲");
+  var artists = String((song && song.artists) || "");
+  var line = String(lyricLine || "");
+  var drawText = function () {
+    ctx.fillStyle = "#f5efe6"; ctx.font = "700 54px sans-serif";
+    ctx.fillText(name.length > 14 ? name.slice(0, 14) + "…" : name, 64, 1060);
+    ctx.fillStyle = "#c9b8a3"; ctx.font = "30px sans-serif";
+    ctx.fillText(artists.slice(0, 20), 64, 1112);
+    if (line) {
+      ctx.fillStyle = "#f5efe6"; ctx.font = "44px sans-serif";
+      var l1 = line.length > 18 ? line.slice(0, 18) : line;
+      var l2 = line.length > 18 ? line.slice(18, 36) : "";
+      ctx.fillText("“" + l1 + (l2 ? "" : "”"), 64, 1220);
+      if (l2) ctx.fillText(l2 + "”", 64, 1280);
+    }
+    ctx.fillStyle = "#8a7a68"; ctx.font = "26px sans-serif";
+    ctx.fillText("拾音 · 分享", 64, H - 80);
+    return cv.toDataURL("image/png");
+  };
+  var cover = (song && song.cover) || "";
+  if (!cover) { ctx.fillStyle = "#3d2b1f"; ctx.fillRect(64, 140, W - 128, 860); return Promise.resolve(drawText()); }
+  var img = new Image(); img.crossOrigin = "anonymous";
+  return new Promise(function (resolve) {
+    var done = false;
+    var finish = function (ok) {
+      if (done) return; done = true;
+      if (ok) { try { ctx.drawImage(img, 64, 140, W - 128, 860); } catch (e) {} }
+      else { ctx.fillStyle = "#3d2b1f"; ctx.fillRect(64, 140, W - 128, 860); }
+      resolve(drawText());
+    };
+    img.onload = function () { finish(true); };
+    img.onerror = function () { finish(false); };
+    setTimeout(function () { finish(false); }, 5000);
+    img.src = cover;
+  });
+}
+// fix50（2.9.22 歌词做成壁纸）：1080x1920 手机壁纸，封面大图 + 喜欢的
+// 一句歌词 + 歌名/歌手，暖底。返回 dataURL；设成壁纸要走系统相册或
+// 壁纸选择器（拾音没有直接设系统壁纸的权限），面板里会写清楚。
+function syWallpaper2922(song, lyricLine) {
+  var W = 1080, H = 1920;
+  var cv = document.createElement("canvas"); cv.width = W; cv.height = H;
+  var ctx = cv.getContext("2d");
+  var g = ctx.createLinearGradient(0, 0, 0, H);
+  g.addColorStop(0, "#171310"); g.addColorStop(0.6, "#241a12"); g.addColorStop(1, "#3d2b1f");
+  ctx.fillStyle = g; ctx.fillRect(0, 0, W, H);
+  var name = String((song && song.name) || "未知歌曲");
+  var artists = String((song && song.artists) || "");
+  var line = String(lyricLine || "");
+  var drawText = function () {
+    ctx.textAlign = "center";
+    ctx.fillStyle = "#f5efe6"; ctx.font = "700 58px sans-serif";
+    ctx.fillText(name.length > 14 ? name.slice(0, 14) + "…" : name, W / 2, 1420);
+    ctx.fillStyle = "#c9b8a3"; ctx.font = "32px sans-serif";
+    ctx.fillText(artists.slice(0, 24), W / 2, 1480);
+    if (line) {
+      ctx.fillStyle = "#f5efe6"; ctx.font = "52px sans-serif";
+      var l1 = line.length > 16 ? line.slice(0, 16) : line;
+      var l2 = line.length > 16 ? line.slice(16, 32) : "";
+      ctx.fillText("“" + l1 + (l2 ? "" : "”"), W / 2, 1560);
+      if (l2) ctx.fillText(l2 + "”", W / 2, 1630);
+    }
+    ctx.fillStyle = "#8a7a68"; ctx.font = "28px sans-serif";
+    ctx.fillText("拾音", W / 2, H - 90);
+    return cv.toDataURL("image/png");
+  };
+  var cover = (song && song.cover) || "";
+  if (!cover) { ctx.fillStyle = "#3d2b1f"; ctx.fillRect(140, 300, W - 280, 800); return Promise.resolve(drawText()); }
+  var img = new Image(); img.crossOrigin = "anonymous";
+  return new Promise(function (resolve) {
+    var done = false;
+    var finish = function (ok) {
+      if (done) return; done = true;
+      if (ok) { try { ctx.drawImage(img, 140, 300, W - 280, 800); } catch (e) {} }
+      else { ctx.fillStyle = "#3d2b1f"; ctx.fillRect(140, 300, W - 280, 800); }
+      resolve(drawText());
+    };
+    img.onload = function () { finish(true); };
+    img.onerror = function () { finish(false); };
+    setTimeout(function () { finish(false); }, 5000);
+    img.src = cover;
+  });
 }
 function sy2918ShareImage(pl) {
   var link = "https://music.163.com/playlist?id=" + (pl.id || "");
@@ -18087,6 +19148,13 @@ function sy2918CurrentLyricLine() {
       }
     }
   } catch (e) {}
+  // fix29（2.9.22 锁屏/桌面歌词更好看）：.lyric-line 里找不到当前行时
+  // （客户端换了行结构），改从逐字单元 [data-karaoke-unit][data-st='c']
+  // 里取当前行——锁屏歌词不断档，不会突然空白。
+  try {
+    var ku = document.querySelector("[data-karaoke-unit][data-st='c']");
+    if (ku) { var kt = (ku.textContent || "").trim(); if (kt) return { text: kt, roma: "", trans: "", next: "" }; }
+  } catch (e2) {}
   return null;
 }
 var sy2918LastLyricPushed = "";
@@ -18108,7 +19176,9 @@ function sy2918DeskLyricPush() {
           for (var i = 0; i < aus.length; i++) { if (aus[i].currentTime > 0 || !aus[i].paused) { au = aus[i]; break; } }
           if (au) { playing = !au.paused; pos = au.currentTime || 0; dur = au.duration || 0; }
         } catch (e2) {}
-        plug.update({ title: now ? now.name : "", artist: now ? (now.artists || "") : "", album: "", cover: now ? (now.cover || "") : "", playing: playing, position: pos, duration: dur, lyric: text }).catch(function () {});
+        // fix29：锁屏通知多带罗马音和下一行（系统支不支持显示由系统定，
+        // 至少当前行 + 下一行不断档；锁屏字号本身是系统管的，桥接层改不了）。
+        plug.update({ title: now ? now.name : "", artist: now ? (now.artists || "") : "", album: "", cover: now ? (now.cover || "") : "", playing: playing, position: pos, duration: dur, lyric: text, roma: line ? line.roma : "", next: line ? line.next : "" }).catch(function () {});
       }
     } catch (e) {}
   } catch (e) {}
@@ -18138,6 +19208,52 @@ function sy2918DeskLyricHide() { try { if (window.mpNative && window.mpNative.ly
 
 /* ---------- 音质升级（只报真实档位） ---------- */
 var SY2918_LEVEL_NAMES = { jymaster: "鲸云母带", hires: "Hi-Res 无损", lossless: "无损", exhigh: "极高", higher: "较高", standard: "标准" };
+// fix38a（2.9.22 音质音效再好一点）：音质一键升/降档——读当前档（存的偏好
+// 优先，其次看播放条音质按钮的文字），取下一档的流地址直接换上去，
+// 不用再进菜单一层层点；换档不断歌（保留当前进度，尽量不断流）。
+// 档位从高到低：鲸云母带 / Hi-Res / 无损 / 极高 / 较高 / 标准。
+var SY2922_LEVELS = ["jymaster", "hires", "lossless", "exhigh", "higher", "standard"];
+var SY2922_LEVEL_NAMES = { jymaster: "鲸云母带", hires: "Hi-Res", lossless: "无损", exhigh: "极高", higher: "较高", standard: "标准" };
+function syQualityCurrent2922() {
+  try { var p = localStorage.getItem("shiyin-quality-level"); if (p && SY2922_LEVELS.indexOf(p) >= 0) return p; } catch (e) {}
+  try {
+    var btns = document.querySelectorAll("button");
+    for (var i = 0; i < btns.length; i++) {
+      var tx = (btns[i].textContent || "").trim();
+      if (/母带/.test(tx)) return "jymaster";
+      if (/Hi-Res|HiRes/i.test(tx)) return "hires";
+      if (/无损|FLAC/i.test(tx)) return "lossless";
+      if (/极高|320K/i.test(tx)) return "exhigh";
+      if (/较高|192K/i.test(tx)) return "higher";
+      if (/标准|128K/i.test(tx)) return "standard";
+    }
+  } catch (e) {}
+  return "exhigh";
+}
+function syQualityStep2922(dir) {
+  var cur = syQualityCurrent2922();
+  var idx = SY2922_LEVELS.indexOf(cur);
+  var next = SY2922_LEVELS[Math.max(0, Math.min(SY2922_LEVELS.length - 1, idx + (dir < 0 ? 1 : -1)))];
+  if (next === cur) return Promise.resolve({ ok: false, why: "已经是" + (dir > 0 ? "最高" : "最低") + "档了", level: cur });
+  return sy2918NowSongId().then(function (id) {
+    if (!id) return { ok: false, why: "没在放歌" };
+    return Actions.songUrl({ id: id, level: next, fresh: true }).then(function (out) {
+      if (!out || !out.url) return { ok: false, why: "这首没有" + (SY2922_LEVEL_NAMES[next] || next) + "档", level: cur };
+      try { localStorage.setItem("shiyin-quality-level", next); } catch (e) {}
+      var a = null;
+      try { a = musicAudio(); } catch (e2) {}
+      if (a) {
+        try {
+          var pos = a.currentTime || 0; var wasPlaying = !a.paused;
+          a.pause(); a.src = out.url;
+          try { a.currentTime = pos; } catch (e3) {}
+          if (wasPlaying) { var pp = a.play(); if (pp && pp.catch) pp.catch(function () {}); }
+        } catch (e4) {}
+      }
+      return { ok: true, from: cur, level: next, name: SY2922_LEVEL_NAMES[next] || next };
+    });
+  });
+}
 function sy2918QualityCheck(songId) {
   var levels = ["jymaster", "hires", "lossless", "exhigh", "higher", "standard"];
   var jobs = levels.map(function (lv) { return resolveStream(songId, lv, session).catch(function () { return { url: null }; }).then(function (r) { return { level: lv, name: SY2918_LEVEL_NAMES[lv] || lv, ok: !!(r && r.url), br: (r && r.br) || 0, type: (r && r.type) || "", trial: !!(r && r.trial) }; }); });
@@ -18204,6 +19320,82 @@ function sy2918DidYouMean(q) {
   });
   return best;
 }
+// fix28（2.9.22 搜索更聪明）+ fix43（2.9.22 歌手主页更全）：
+// 打错字也能找到——对云搜索的结果按归一化歌名/歌手算编辑距离重排，
+// 错一两个字也把最像的顶到前面；搜歌手直接到他主页——解析歌手 id 后
+// 一次拉齐热门歌、专辑、相似歌手（相似歌手要登录，未登录时诚实说没有）。
+function syFuzzyNorm2922(s) {
+  return String(s || "").toLowerCase().replace(/[\s\-\_\(\)\[\]「」『』'"“”‘’·,.!！?？:：;；\/\\]+/g, "");
+}
+function syFuzzySearch2922(q) {
+  q = String(q || "").trim();
+  if (!q) return Promise.resolve({ ok: true, list: [], didYouMean: null });
+  var nq = syFuzzyNorm2922(q);
+  var songsP = eapiRetry("/api/cloudsearch/pc", { s: q, type: 1, limit: 10, offset: 0, total: false }, syAiCookie(), { retries: 1 })
+    .catch(function () { return { json: {} }; })
+    .then(function (res) {
+      var raw = (((res.json && res.json.result) || {}).songs) || [];
+      return raw.map(function (x) { try { return toSong(x); } catch (e) { return null; } }).filter(Boolean).map(function (s0) {
+        var nn = syFuzzyNorm2922((s0.name || "") + (s0.artists || ""));
+        var dName = sy2918Levenshtein(nq, syFuzzyNorm2922(s0.name || ""));
+        var dFull = sy2918Levenshtein(nq, nn);
+        var sub = nn.indexOf(nq) >= 0 || syFuzzyNorm2922(s0.name || "").indexOf(nq) >= 0;
+        return { kind: "song", id: s0.id, name: s0.name, artists: s0.artists || "", score: sub ? 0 : Math.min(dName, dFull) };
+      });
+    });
+  var artistsP = eapiRetry("/api/cloudsearch/pc", { s: q, type: 100, limit: 3, offset: 0, total: false }, syAiCookie(), { retries: 1 })
+    .catch(function () { return { json: {} }; })
+    .then(function (res) {
+      var raw = (((res.json && res.json.result) || {}).artists) || [];
+      return raw.map(function (a) {
+        var d = sy2918Levenshtein(nq, syFuzzyNorm2922(a.name || ""));
+        return { kind: "artist", id: a.id, name: a.name || "", score: d };
+      });
+    });
+  return Promise.all([songsP, artistsP]).then(function (parts) {
+    var songs = parts[0] || [], artists = parts[1] || [];
+    var th = function (len) { return Math.max(2, Math.floor(len / 3)); };
+    songs = songs.filter(function (x) { return x.score === 0 || x.score <= th(Math.max(nq.length, syFuzzyNorm2922(x.name).length)); });
+    songs.sort(function (a, b) { return a.score - b.score; });
+    artists = artists.filter(function (x) { return x.score <= th(Math.max(nq.length, syFuzzyNorm2922(x.name).length)); });
+    artists.sort(function (a, b) { return a.score - b.score; });
+    var list = artists.slice(0, 1).concat(songs.slice(0, 8));
+    var mean = null;
+    if (list.length && list[0].score > 0) mean = list[0].name;
+    else if (!list.length) { var m = sy2918DidYouMean(q); if (m) mean = m; }
+    return { ok: true, q: q, list: list, didYouMean: mean };
+  });
+}
+function syArtistHome2922(name) {
+  var nm = String(name || "").trim();
+  if (!nm) return Promise.resolve({ ok: false, why: "先填歌手名" });
+  return sy2918ArtistIdByName(nm).then(function (r) {
+    if (!r.ok) return r;
+    var id = r.id;
+    var detP = eapi("/api/v1/artist/" + id, {}, syAiCookie()).catch(function () { return { json: {} }; });
+    var albP = eapi("/api/artist/album", { id: id, limit: 12, offset: 0 }, syAiCookie()).catch(function () { return { json: {} }; });
+    var simP = weapi("/api/discovery/simiArtist", { artistid: id }, syAiCookie()).catch(function () { return { json: {} }; });
+    return Promise.all([detP, albP, simP]).then(function (parts) {
+      var det = parts[0].json || {}, alb = parts[1].json || {}, sim = parts[2].json || {};
+      var a = det.artist || {};
+      var hot = ((det.hotSongs || []).map(function (x) { try { return toSong(x); } catch (e) { return null; } }).filter(Boolean));
+      var albums = ((alb.hotAlbums || []).map(function (x) {
+        return { id: x.id, name: x.name || "", cover: (x.picUrl || "").replace(/^http:\/\//, "https://"), publishTime: x.publishTime || 0 };
+      }));
+      var similar = ((sim.artists || []).map(function (x) { return { id: x.id, name: x.name || "", cover: (x.picUrl || "").replace(/^http:\/\//, "https://") }; }));
+      var similarNote = similar.length ? "" : "相似歌手要登录网易云才给数据，未登录时看不到（网易云回 301），不是拾音坏了。";
+      // 搜歌手直接到他主页：如果搜索结果里已经有这位歌手的链接，点它进主页。
+      var clicked = false;
+      try {
+        var links = document.querySelectorAll("a,button");
+        for (var i = 0; i < links.length; i++) {
+          if ((links[i].textContent || "").trim() === (a.name || nm)) { links[i].click(); clicked = true; break; }
+        }
+      } catch (e) {}
+      return { ok: true, id: id, name: a.name || nm, avatar: (a.picUrl || "").replace(/^http:\/\//, "https://"), desc: a.briefDesc || "", hotSongs: hot, albums: albums, similar: similar, similarNote: similarNote, clicked: clicked };
+    });
+  });
+}
 function sy2918SearchHelp(q) {
   var mean = sy2918DidYouMean(q);
   return { q: q, didYouMean: mean, tips: ["只打歌名的一部分也行，不用打全", "搜歌手名会列出他的热门歌", "QQ 曲库的歌：在搜索框切到 QQ 再搜一次", "搜不到的歌可能是版权下架，试试搜同名翻唱或现场版"] };
@@ -18214,6 +19406,28 @@ function sy2918SearchHistAdd(q) {
   h.unshift(q); sy2918Set("searchHist", h.slice(0, 30));
 }
 
+// fix30（2.9.22 打开即听）：不用等登录先能听免费歌——取流本来就不强制
+// 要登录（cookie 为空时免费歌一样能取到地址，会员歌才回试听/空）。
+// 下面两个入口是探针和面板用的：匿名取流 + 未登录热门歌单（云搜索，
+// 不要 cookie），让首页没登录时也有能马上点的歌；登录了再听会员歌。
+function syGuestFree2922(id) {
+  id = Number(id || 0);
+  if (!id) return Promise.resolve({ ok: false, why: "no-id" });
+  return resolveStream(id, "exhigh", null).catch(function () { return { url: null }; }).then(function (r) {
+    return { ok: !!(r && r.url), url: (r && r.url) || "", trial: !!(r && r.trial), trialEndSec: (r && r.trialEndSec) || 0, note: (r && r.url) ? (r.trial ? "会员歌试听中，登录网易云会员播完整版" : "免费歌，不登录也能播完整版") : "这首播不了，登录网易云会员后试试" };
+  });
+}
+function syGuestHot2922() {
+  return cached("guestHot2922", 30 * 60 * 1000, function () {
+    return eapiRetry("/api/cloudsearch/pc", { s: "热门", type: 1, limit: 10, offset: 0, total: false }, "", { retries: 1 })
+      .catch(function () { return { json: {} }; })
+      .then(function (res) {
+        var raw = (((res.json && res.json.result) || {}).songs) || [];
+        var songs = raw.map(function (x) { try { return toSong(x); } catch (e) { return null; } }).filter(Boolean);
+        return { ok: true, songs: songs, note: "未登录热门歌（云搜索，不要登录），点一首就能播；会员歌要登录后才完整。" };
+      });
+  });
+}
 /* ---------- 会员歌完整播放（试听检测，只报实情） ---------- */
 function sy2918TrialCheck(songId) {
   return resolveStream(songId, "lossless", session).catch(function () { return { url: null, trial: false }; }).then(function (r) {
@@ -18302,22 +19516,30 @@ function sy2918PanelSections() {
     { title: "互动与内容", rows: [
       { n: "看评论", d: "当前这首歌的网易云热门评论", fn: function () { sy2918OpenComments(); return { ok: true }; } },
       { n: "私人 FM", d: "一点就无限放，红心/切歌", fn: function () { sy2918OpenFm(); return { ok: true }; } },
+      { n: "歌曲故事卡", d: "每首歌一张故事卡：哪部番/剧的歌，讲了什么故事；找不到出处就讲歌词，不编", fn: function () { syStoryCardOpen2922(); return { ok: true }; } },
       { n: "播客与有声书", d: "电台节目、有声小说入口", fn: function () { return sy2918DjRecommend(); } },
       { n: "官方精选歌单", d: "网易云精品歌单", fn: function () { return sy2918Editorial(); } }
     ] },
     { title: "播放、显示与音质", rows: [
       { n: "流体皮肤", d: "黑胶 / 极简 / 沉浸 / 磁带 · 跟着节奏流动", fn: function () { return syFluidSkinSet("immersive"); } },
       { n: "桌面歌词窗口", d: "Windows 浮动歌词窗；手机走锁屏歌词", fn: function () { return sy2918DeskLyricShow(); } },
+      { n: "播放页自己排", d: "歌词放前面/按钮松紧/封面大小，自己调，调完记得保存", fn: function () { syNpLayoutOpen2922(); return { ok: true }; } },
+      { n: "材质包", d: "玻璃/金属/皮革布艺/自然材质，整套换（播放页+歌词页+底部栏），流体皮肤不动", fn: function () { syMaterialOpen2922(); return { ok: true }; } },
       { n: "迷你播放器", d: "Windows 缩成小条挂在角落", fn: function () { return sy2918MiniShow(); } },
       { n: "查当前这首的音质档位", d: "Hi-Res/鲸云母带有没有，实测为准", fn: function () { return sy2918NowSongId().then(function (id) { return id ? sy2918QualityCheck(id) : { ok: false, why: "没在放歌" }; }); } }
     ] },
     { title: "歌单管理", rows: [
       { n: "存当前这句歌词", d: "放进歌词本", fn: function () { return sy2918LyricSaveCurrent(); } },
       { n: "今日足迹", d: "今天听了什么、本周循环最多", fn: function () { return sy2918FootprintStats(); } },
+      { n: "首页自己排", d: "首页哪些入口放前面，自己调顺序，不想要的藏起来", fn: function () { syHomeLayoutOpen2922(); return { ok: true }; } },
+      { n: "听歌回顾", d: "每周/每月听了什么歌、听了多久，一键生成回顾", fn: function () { return syReview2922("week"); } },
+      { n: "听歌日历", d: "每天听了什么歌，在日历上留个印记", fn: function () { var d = new Date(); return syCalendar2922(d.getFullYear(), d.getMonth() + 1); } },
       { n: "分享歌单成图片", d: "当前歌单生成图片，扫码就能听", fn: function () { return sy2918MyPlaylists().then(function (r) { return r; }); } }
     ] },
     { title: "核心体验", rows: [
       { n: "核心体验自检", d: "逐字跟唱、拖尾、衔接、限流状态", fn: function () { return sy2918DiagRun(); } },
+      { n: "改一句歌词", d: "错词/错行/错翻译自己改，改完马上对上，下次打开还是改好的", fn: function () { syLyricEditOpen2922(); return { ok: true }; } },
+      { n: "歌曲信息纠错", d: "歌名/歌手/封面错了报上去，AI 改好本机显示（网易云库改不了）", fn: function () { sySongFixOpen2922(); return { ok: true }; } },
       { n: "查这首是不是试听", d: "会员歌完整版还是 30 秒预览", fn: function () { return sy2918NowSongId().then(function (id) { return id ? sy2918TrialCheck(id) : { ok: false, why: "没在放歌" }; }); } }
     ] }
   ];
@@ -18703,6 +19925,18 @@ function buildSy2918CardC() {
   opInput.style.cssText = sizeInput.style.cssText;
   opInput.addEventListener("change", function () { sy2918DeskLyricStyleSet({ opacity: Number(opInput.value) || 0.9 }); });
   body.appendChild(opInput);
+  // fix29：桌面歌词罗马音/翻译开关（样式里本来就有 showRoma/showTrans，
+  // 一直没有入口调）。锁屏字号是系统管的，这里调的是桌面歌词窗。
+  var romaBtn = document.createElement("button");
+  romaBtn.textContent = "桌面歌词罗马音：" + (st.showRoma === false ? "关" : "开");
+  romaBtn.style.cssText = "background:rgba(255,255,255,0.08);border:1px solid rgba(255,255,255,0.12);color:inherit;border-radius:8px;padding:7px 10px;margin:0 6px 6px 0;";
+  romaBtn.addEventListener("click", function () { var d = sy2918DeskLyricStyle(); var v = d.showRoma === false; sy2918DeskLyricStyleSet({ showRoma: !v }); romaBtn.textContent = "桌面歌词罗马音：" + (v ? "关" : "开"); });
+  body.appendChild(romaBtn);
+  var transBtn = document.createElement("button");
+  transBtn.textContent = "桌面歌词翻译：" + (st.showTrans === false ? "关" : "开");
+  transBtn.style.cssText = romaBtn.style.cssText;
+  transBtn.addEventListener("click", function () { var d = sy2918DeskLyricStyle(); var v = d.showTrans === false; sy2918DeskLyricStyleSet({ showTrans: !v }); transBtn.textContent = "桌面歌词翻译：" + (v ? "关" : "开"); });
+  body.appendChild(transBtn);
   sy2918RowBtn(body, "查当前歌的音质档位", function () { sy2918NowSongId().then(function (id) { if (!id) { sy2918Toast("没在放歌"); return; } sy2918RunInto(res, function () { return sy2918QualityCheck(id); }); }); return { ok: true }; });
   sy2918RowBtn(body, "会员权益", function () { sy2918RunInto(res, function () { return sy2918MemberBenefits(); }); return { ok: true }; });
   var note = document.createElement("p");
@@ -19811,6 +21045,56 @@ try {
         return { ok: true, chipAbsent: false, interArea: Math.round(ox * oy), chip: { x: Math.round(cb.x), y: Math.round(cb.y), w: Math.round(cb.width), h: Math.round(cb.height) }, tog: { x: Math.round(tb.x), y: Math.round(tb.y), w: Math.round(tb.width), h: Math.round(tb.height) } };
       } catch (e) { return { ok: false, why: String((e && e.message) || e) }; }
     }
+  };
+  window.__shiyinBridge._test.sy2922 = {
+    version: function () { return BRIDGE_VERSION; },
+    netGap: function () { try { return { ok: true, gapMs: syNetGapMs, gapNowMs: syNetGapNow() }; } catch (e) { return { ok: false, why: String((e && e.message) || e) }; } },
+    failedPush: function (req) { try { syNetFailedPush(req || { prio: 1, id: "t1" }); return { ok: true, len: syNetFailedQ.length }; } catch (e) { return { ok: false, why: String((e && e.message) || e) }; } },
+    failedQ: function () { try { return { ok: true, q: syNetFailedQ.map(function (r) { return { prio: r.prio, id: r.id || r.key, key: r.key }; }) }; } catch (e) { return { ok: false, why: String((e && e.message) || e) }; } },
+    xfade: function () { try { var f = xfadeState.fade || null; return { ok: true, fade: f ? { mainFrom: f.mainFrom, mainTo: f.mainTo, mainDur: f.mainDur } : null, lastDurMs: xfadeState.lastDurMs }; } catch (e) { return { ok: false, why: String((e && e.message) || e) }; } },
+    aiCache: function () { try { return { ok: true, size: Object.keys(syAiDecisionCache || {}).length }; } catch (e) { return { ok: false, why: String((e && e.message) || e) }; } },
+    power: function () { try { return { ok: true, on: syPowerSave2922On() }; } catch (e) { return { ok: false, why: String((e && e.message) || e) }; } },
+    powerSet: function (v) { try { syPowerSaveSet2922(!!v); return { ok: true, on: syPowerSave2922On() }; } catch (e) { return { ok: false, why: String((e && e.message) || e) }; } },
+    organizePlan: function (songs) { try { return { ok: true, plan: syOrganize2922Plan(songs || []) }; } catch (e) { return { ok: false, why: String((e && e.message) || e) }; } },
+    fuzzySearch: function (q) { return syFuzzySearch2922(q); },
+    artistHome: function (name) { return syArtistHome2922(name); },
+    deskLyric: function () { try { return { ok: true, style: sy2918DeskLyricStyle(), line: sy2918CurrentLyricLine() }; } catch (e) { return { ok: false, why: String((e && e.message) || e) }; } },
+    guestFree: function (id) { return syGuestFree2922(id); },
+    hotkey: function (action) { try { return syHotkeyHandle2922(action); } catch (e) { return { ok: false, why: String((e && e.message) || e) }; } },
+    hotkeyEvent: function (key) { try { document.dispatchEvent(new KeyboardEvent("keydown", { key: key, bubbles: true, cancelable: true })); return { ok: true, key: key }; } catch (e) { return { ok: false, why: String((e && e.message) || e) }; } },
+    qualityStep: function (dir) { return syQualityStep2922(dir); },
+    adaptiveOn: function () { try { return { ok: true, on: syAi299bGet("adaptive", true) }; } catch (e) { return { ok: false, why: String((e && e.message) || e) }; } },
+    phonesAB: function () { try { return syPhonesAB2922(); } catch (e) { return { ok: false, why: String((e && e.message) || e) }; } },
+    recFilter: function (songs) { try { return { ok: true, out: syRecFilter2922(songs || []) }; } catch (e) { return { ok: false, why: String((e && e.message) || e) }; } },
+    shareSong: function (song, line) { return syShareSong2922(song, line); },
+    review: function (p) { try { return syReview2922(p || "week"); } catch (e) { return { ok: false, why: String((e && e.message) || e) }; } },
+    calendar: function (y, m) { try { return syCalendar2922(y, m); } catch (e) { return { ok: false, why: String((e && e.message) || e) }; } },
+    storyCard: function (song) { return syStoryCard2922(song); },
+    wallpaper: function (song, line) { return syWallpaper2922(song, line); },
+    lyricEdit: function (id, idx, text, trans) { try { return syLyricEdit2922(id, idx, text, trans); } catch (e) { return { ok: false, why: String((e && e.message) || e) }; } },
+    lyricEditDel: function (id, idx) { try { return syLyricEditDelete2922(id, idx); } catch (e) { return { ok: false, why: String((e && e.message) || e) }; } },
+    lyricApply: function (id, lines) { try { return { ok: true, lines: syLyricApplyUserEdits2922(id, lines || []) }; } catch (e) { return { ok: false, why: String((e && e.message) || e) }; } },
+    songFix: function (patch) { try { return sySongFix2922(patch); } catch (e) { return { ok: false, why: String((e && e.message) || e) }; } },
+    songFixApply: function (s0) { try { return sySongFixApplyToSong(s0 || {}); } catch (e) { return { ok: false, why: String((e && e.message) || e) }; } },
+    npLayout: function () { try { return syNpLayout2922(); } catch (e) { return { ok: false, why: String((e && e.message) || e) }; } },
+    npLayoutSet: function (L) { try { localStorage.setItem("shiyin-np-layout-v1", JSON.stringify(L || {})); syNpLayoutApply2922(); return { ok: true, applied: true }; } catch (e) { return { ok: false, why: String((e && e.message) || e) }; } },
+    homeSections: function () { try { return { ok: true, titles: syHomeSections2922().map(function (s) { return s.title; }) }; } catch (e) { return { ok: false, why: String((e && e.message) || e) }; } },
+    homeLayoutSet: function (L) { try { localStorage.setItem("shiyin-home-layout-v1", JSON.stringify(L || {})); syHomeLayoutApply2922(); return { ok: true, applied: true }; } catch (e) { return { ok: false, why: String((e && e.message) || e) }; } },
+    roomParse: function (text) { try { return syRoomParseInvite2922(text); } catch (e) { return { ok: false, why: String((e && e.message) || e) }; } },
+    localMatch: function (files) { return sy2918LocalAutoMatch(files || []); },
+    stageLight: function () { try { var el = document.querySelector(".sy-stage-light"); return { ok: true, present: !!el, opacity: el ? el.style.opacity : "" }; } catch (e) { return { ok: false, why: String((e && e.message) || e) }; } },
+    shareImage: function (pl) { return sy2918ShareImageBuild(pl || { name: "测试歌单", songs: [] }, null); },
+    organizeCreate: function (base, groups) { return syOrganize2922Create(base || "拾音", groups || []); },
+    guestHot: function () { return syGuestHot2922(); },
+    deskLyricSet: function (patch) { try { return { ok: true, style: sy2918DeskLyricStyleSet(patch || {}) }; } catch (e) { return { ok: false, why: String((e && e.message) || e) }; } },
+    songFixDom: function () { try { sySongFixApply2922(); return { ok: true }; } catch (e) { return { ok: false, why: String((e && e.message) || e) }; } },
+    footprintSet: function (list) { try { sy2918Set("footprints", list || []); return { ok: true, n: (list || []).length }; } catch (e) { return { ok: false, why: String((e && e.message) || e) }; } },
+    phonesSet: function (model) { try { syAi299bSave({ phones: model || "AirPods Pro 2" }); return { ok: true, model: syAi299bGet("phones", "") }; } catch (e) { return { ok: false, why: String((e && e.message) || e) }; } },
+    aiRecSet: function (store) { try { localStorage.setItem("shiyin-ai-rec-v1", JSON.stringify(store || {})); return { ok: true }; } catch (e) { return { ok: false, why: String((e && e.message) || e) }; } },
+    material: function () { try { return syMaterial2922(); } catch (e) { return { ok: false, why: String((e && e.message) || e) }; } },
+    materialSet: function (p, v) { try { return syMaterialSet2922(p, v); } catch (e) { return { ok: false, why: String((e && e.message) || e) }; } },
+    materialOff: function () { try { return syMaterialOff2922(); } catch (e) { return { ok: false, why: String((e && e.message) || e) }; } },
+    materialCss: function (p, v) { try { return { ok: true, css: syMaterialCss2922(p, v) }; } catch (e) { return { ok: false, why: String((e && e.message) || e) }; } }
   };
 } catch (e) {}
 
